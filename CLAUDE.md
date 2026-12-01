@@ -34,6 +34,19 @@ alembic revision --autogenerate -m "description"
 
 **Environment**: copy `.env` with `DATABASE_URL=postgresql://postgres:1901@localhost/job_tracker`. Tests use `ENVIRONMENT=test` and SQLite by default (`DATABASE_URL` in `pytest.ini`).
 
+## Daily Job Portal Maintenance
+
+Run `/daily-job-portals` in a fresh session, or paste
+`.claude/commands/daily-job-portals.md`. It reads only the Job Portal tab,
+verifies every `scrape=TRUE` portal, and adds or updates scraper coverage.
+
+Helper commands:
+
+```bash
+python scripts/job_portal_sheet.py --scrape true --probe --summary
+python scripts/verify_scraper.py <slug> --days 8 --check-urls 3
+```
+
 ## Architecture
 
 Four main layers:
