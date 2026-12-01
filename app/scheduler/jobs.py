@@ -405,6 +405,12 @@ COMPANY_NAMES = {
     "paradigmhealth": "Paradigm Health",
     "grange": "Grange Insurance",
     "ibp": "Installed Building Products",
+    "lickingmemorial": "Licking Memorial Health Systems",
+    "truecommerce": "TrueCommerce",
+    "firsthand": "firsthand",
+    "assetwatch": "AssetWatch",
+    "exl": "EXL",
+    "lexisnexis": "LexisNexis",
 }
 
 
