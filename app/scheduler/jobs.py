@@ -411,6 +411,11 @@ COMPANY_NAMES = {
     "assetwatch": "AssetWatch",
     "exl": "EXL",
     "lexisnexis": "LexisNexis",
+    "ssctech": "SS&C Technologies",
+    "redihealth": "Redi.Health",
+    "revolutiongroup": "Revolution Group",
+    "wdpartners": "WD Partners",
+    "quantumhealth": "Quantum Health",
 }
 
 

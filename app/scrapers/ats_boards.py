@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
-SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro). Each fetcher
-returns the project's common job schema grouped by role.
+SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite). Each
+fetcher returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
 """
@@ -1510,4 +1510,89 @@ def fetch_ukg_ultipro_jobs(host, tenant, board, roles, days=7, page_size=50):
             "description": _clean(opportunity.get("BriefDescription") or "N/A"),
             "_posted": posted,
         })
+    return _by_role(jobs, roles, days)
+
+
+# --- Jobvite -----------------------------------------------------------------
+
+def _jobvite_location(job_location):
+    """Flatten schema.org jobLocation into a short display string."""
+    if not job_location:
+        return "N/A"
+    if isinstance(job_location, dict):
+        job_location = [job_location]
+    parts = []
+    for loc in job_location:
+        addr = (loc or {}).get("address") or {}
+        if isinstance(addr, str):
+            parts.append(addr)
+            continue
+        parts.extend(
+            part for part in (
+                addr.get("addressLocality"),
+                addr.get("addressRegion"),
+                addr.get("addressCountry"),
+            ) if part
+        )
+    return ", ".join(dict.fromkeys(parts)) or "N/A"
+
+
+def _jobvite_detail(job_url):
+    response = requests.get(job_url, headers=HTML_HEADERS, timeout=30)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    for script in soup.find_all("script", {"type": "application/ld+json"}):
+        try:
+            data = json.loads(script.string or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(data, list):
+            data = next((item for item in data if item.get("@type") == "JobPosting"), {})
+        if data.get("@type") != "JobPosting":
+            continue
+        posted = _parse_iso(data.get("datePosted"))
+        return {
+            "job_title": data.get("title") or "N/A",
+            "location": _jobvite_location(data.get("jobLocation")),
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": data.get("employmentType") or "N/A",
+            "description": _clean(data.get("description")),
+            "_posted": posted,
+        }
+    return None
+
+
+def fetch_jobvite_jobs(company, roles, days=7):
+    """Jobs from https://jobs.jobvite.com/<company>/jobs via list links + JobPosting JSON-LD."""
+    list_url = f"https://jobs.jobvite.com/{company}/jobs"
+    response = requests.get(list_url, headers=HTML_HEADERS, timeout=30)
+    response.raise_for_status()
+    job_ids = sorted(set(re.findall(
+        rf"/{re.escape(company)}/job/([A-Za-z0-9]+)",
+        response.text,
+    )))
+    jobs = []
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {
+            executor.submit(
+                _jobvite_detail,
+                f"https://jobs.jobvite.com/{company}/job/{job_id}",
+            ): job_id
+            for job_id in job_ids
+        }
+        for future in as_completed(futures):
+            job_id = futures[future]
+            detail = future.result()
+            if not detail:
+                continue
+            jobs.append({
+                "job_title": detail["job_title"],
+                "job_id": job_id,
+                "location": detail["location"],
+                "job_url": f"https://jobs.jobvite.com/{company}/job/{job_id}",
+                "date_posted": detail["date_posted"],
+                "employment_type": detail["employment_type"],
+                "description": detail["description"],
+                "_posted": detail["_posted"],
+            })
     return _by_role(jobs, roles, days)
