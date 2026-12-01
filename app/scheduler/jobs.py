@@ -422,6 +422,8 @@ COMPANY_NAMES = {
     "honda": "Honda",
     "dhl": "DHL Supply Chain",
     "battelle": "Battelle",
+    "nirvana": "Nirvana Insurance",
+    "pathrobotics": "Path Robotics",
 }
 
 
