@@ -392,6 +392,12 @@ COMPANY_NAMES = {
     "lucy": "Lucy AI",
     "igsenergy": "IGS Energy",
     "scotts": "Scotts Miracle-Gro",
+    "amazon": "Amazon",
+    "coreweave": "CoreWeave",
+    "westfield": "Westfield Insurance",
+    "worthington": "Worthington Enterprises",
+    "worthingtonsteel": "Worthington Steel",
+    "icumedical": "ICU Medical",
 }
 
 
