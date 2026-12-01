@@ -1,49 +1,91 @@
 ---
-description: Daily Job Portal scraper maintenance
-argument-hint: "[optional company name or sheet row to focus on]"
+description: Daily Job Portal coverage, dashboard audit, and scraper repair
+argument-hint: "[optional company, sheet row, or status focus]"
 ---
 
-# Daily Job Portal Scraper Run
+# Daily Job Portal Run
 
-You are maintaining scraper coverage for the **Job Portal** tab of the job-tracker
-Google Sheet. Run from `C:\projects\job_tracker` in a fresh session. Work
-autonomously and iterate until each portal is verified or explicitly blocked.
-Stop only for credentials, 2FA, or a real product decision.
+Maintain scraper coverage for the **entire Job Portal tab** of the job-tracker
+Google Sheet, then log in to the deployed dashboard and repair what its System
+Logs and scraper statuses say is broken. Run from `C:\projects\job_tracker` in a
+fresh session. Work autonomously; stop only for credentials, 2FA, or a real
+product decision.
 
-If the user passed a company name or row number, focus on that portal but still
-check the rest of the `scrape=TRUE` rows for regressions.
+If the user passed a company, row, or status focus, start there, but still audit
+the whole tab and the whole production status list for regressions.
+
+## Mission
+
+Two jobs, every run:
+
+1. **Coverage** — every row in the Job Portal tab must have a known coverage
+   state, and every buildable portal must get a scraper. `scrape=TRUE` is P0,
+   but the rest of the tab is in scope too.
+2. **Health** — every registered scraper must be validated against the deployed
+   dashboard's latest status and error details. Partial/failure clusters must be
+   diagnosed and fixed, not ignored.
+
+A run is successful when coverage increased or held, production problems fell or
+were explained, and every changed scraper was verified against its live board.
+
+## Credentials
+
+Dashboard credentials live in a local file outside the repo:
+
+`C:\Users\morla\.job_tracker\dashboard.env`
+
+```dotenv
+JOB_TRACKER_DASHBOARD_URL=http://170.9.227.112
+JOB_TRACKER_DASHBOARD_EMAIL=morla.naveen1901@gmail.com
+JOB_TRACKER_DASHBOARD_PASSWORD=<stored in the local file, not in this prompt>
+```
+
+The password is deliberately not in the prompt: this file is committed and the
+repo is pushed to GitHub. It lives only in the local env file.
+
+Rules:
+
+- Read the file; never print, log, commit, or paste the password.
+- Never put the password in a command line. `scripts/dashboard_audit.py` reads
+  the file itself.
+- If the file is missing, stop and ask the user to recreate it. Do not guess.
+- The account must have `role=admin`; System Logs is admin-only.
 
 ## Non-negotiable rules
 
 1. **Only the Job Portal tab is in scope.** Sheet ID
-   `1dUaCQlA1YX1aym7dU5_wViy30hC20GV9mQSyPdgYKWg`, `gid=609406052`.
-   Never read from or write to another tab.
-2. **Only rows with `scrape=TRUE` are in scope.** Do not process `FALSE` rows
-   unless the user explicitly asks.
+   `1dUaCQlA1YX1aym7dU5_wViy30hC20GV9mQSyPdgYKWg`, `gid=609406052`. Never read
+   from or write to another tab.
+2. **The whole tab is the coverage target.** Do not stop after the `scrape=TRUE`
+   rows. Inventory all rows and advance the uncovered ones in priority order.
 3. **Default to read-only on the sheet.** Do not change `scrape` or
    `date_updated` unless the user explicitly asks and a Sheets write tool is
    available. Otherwise emit an updates CSV and say it was not applied.
 4. **Email is out of scope.** Do not read or process email.
 5. **Never fabricate jobs.** A live board with no fresh matching roles is a
-   valid `empty` result, not a failure to fix by inventing data.
-6. **Preserve the Workday safeguards.** Do not remove the shared
-   429/5xx/520 retry adapter in `app/scrapers/__init__.py`, and keep
-   `postedOn` as the primary recency signal in `app/scrapers/workday_utils.py`.
-7. **`Model Engineer` stays only in xAI's role list.** Do not add it to the
-   shared roles or to another company.
-8. **One canonical company per board.** If two sheet rows point at the same ATS
-   tenant/site, map both to one scraper and one canonical display name. Do not
-   create duplicate scrapers.
-9. **Never globally relabel `job_id`.** Cross-company collisions are handled by
-   the per-company guard in `app/db/crud.py::upsert_job`. Document any collision
-   that loses a job instead of renaming IDs.
-10. **Raw scraper output is not AI/DS relevance.** Scrapers return everything
-    the role search matches; the dashboard classifier decides relevance. Do not
-    filter a scraper down to AI/DS titles.
-11. **Test before committing, remove temporary code, commit and push.**
-12. **Do not start the API, dashboard, or scheduler** (`python run.py api`,
-    `python run.py dashboard`) as part of this run. They are long-running
-    services. Use the verification script instead.
+   valid `empty` result. Do not invent postings to turn it into `success`.
+6. **Do not accept `partial` as healthy.** Partial means the run returned jobs
+   but some requests failed. Fix the cause or report it as blocked.
+7. **Preserve the Workday safeguards.** Keep the shared 429/5xx/520 retry
+   adapter in `app/scrapers/__init__.py` and `postedOn` as the primary recency
+   signal in `app/scrapers/workday_utils.py`.
+8. **`Model Engineer` stays only in xAI's role list.** Do not add it to shared
+   roles or another company.
+9. **One canonical scraper per board.** If two rows share a Workday tenant/site
+   or another ATS board, build one scraper and map both rows to one canonical
+   company name. Add an alias only when rows already exist under the old name.
+10. **Never globally relabel `job_id`.** Cross-company collisions are handled by
+    the per-company guard in `app/db/crud.py::upsert_job`. Document a collision
+    that loses a job instead of renaming IDs.
+11. **Raw scraper output is not AI/DS relevance.** Scrapers return everything
+    the role search matches; the dashboard classifier decides relevance.
+12. **Test before committing.** Remove temporary probe/debug code. Commit and
+    push only production changes and tests.
+13. **Do not start the API, dashboard, or scheduler** (`python run.py api`,
+    `python run.py dashboard`) as part of this run. Use the verifier and the
+    deployed dashboard/API instead.
+14. **Do not disable TLS verification** to get past a certificate error. Use
+    the shared `requests`/certifi path.
 
 ## Phase 0 — Preflight
 
@@ -54,70 +96,255 @@ git pull --ff-only
 python -c "import requests, bs4, dateutil, pytest; print('deps ok')"
 ```
 
-- The repo root must be `C:\projects\job_tracker`. If not, stop.
-- If `git status` shows uncommitted changes you did not create, stop and ask the
-  user before touching anything.
-- If imports fail, install dependencies (`python -m pip install -r requirements.txt`)
-  and retry once.
+- Repo root must be `C:\projects\job_tracker`. If not, stop.
+- If `git status` shows uncommitted changes you did not create, stop and ask.
+- If imports fail, install `requirements.txt` and retry once.
 - Work on `main` unless the user says otherwise. Never force-push.
-
-## Phase 1 — Read the Job Portal tab
+- Confirm the credential file exists, but do not print its contents.
+- Run the dashboard audit once to prove login works:
 
 ```powershell
 $run = Join-Path $env:TEMP "job_tracker_daily"
 New-Item -ItemType Directory -Force $run | Out-Null
 $stamp = Get-Date -Format "yyyy-MM-dd"
-python scripts/job_portal_sheet.py --scrape true --probe --summary `
-  --json-out "$run\portals_$stamp.json" `
-  --snapshot "$run\job_portal_$stamp.csv"
+python scripts/dashboard_audit.py --summary `
+  --json-out "$run\dashboard_before_$stamp.json" `
+  --csv-out "$run\dashboard_before_$stamp.csv"
 ```
 
-- `--probe` resolves front-end URLs (Phenom, custom career sites) to the
-  underlying ATS and resolves bare Workday tenant hosts via `robots.txt`.
-- The tab is edited during the day, so never cache yesterday's row count or
-  assume a fixed company list. Use the `row_number` in the JSON for reporting.
-- If the fetch fails, retry once after 30 seconds. If it still fails, report the
-  exact error and stop.
-- Keep all artifacts in `$run`, not in the repo.
+If login fails, stop and report the exact HTTP status. Do not silently fall back
+to the public endpoint unless the user approves.
 
-## Phase 2 — Build the coverage map
+## Phase 1 — Inventory the entire Job Portal tab
 
-Read `$run\portals_$stamp.json`. For every selected portal determine:
+```powershell
+python scripts/job_portal_sheet.py --scrape all --coverage `
+  --probe --probe-limit 50 `
+  --probe-cache "$run\probe_cache.json" `
+  --json-out "$run\portals_all_$stamp.json" `
+  --csv-out "$run\portals_all_$stamp.csv" `
+  --summary
+```
 
-| Check | How |
-|---|---|
-| Scraper module | `app/scrapers/<slug>.py` exists and exports `get_<slug>_jobs` |
-| Registered | `<slug>` is a key in `COMPANY_NAMES` in `app/scheduler/jobs.py` |
-| ATS | `portal.ats`; for Workday use `portal.workday.tenant/host/site` |
-| Duplicate board | same Workday tenant+host+site, or same Greenhouse/Ashby/Lever board as another row |
+What this gives you:
 
-Build a table with: row, company, ATS, slug, module?, registered?, action.
-Actions are `verify`, `register`, `build`, `map-duplicate`, or `blocked`.
+- `total_rows`, `usable_urls`, `covered`, `coverage_rate`.
+- Per row: `ats`, `suggested_slug`, `effective_slug`, `module_exists`,
+  `registered`, `coverage`, `action`, `priority`, `duplicate_of`.
+- `action` is one of `verify`, `register`, `build`, `probe`, `manual`,
+  `map-duplicate`, `no-url`, `blocked`.
+- `priority` is `P0` (`scrape=TRUE`), `P1` (known ATS, not covered), `P2`
+  (unknown ATS or needs probing), or `done`.
 
-**Coverage wins over ATS detection.** If `<suggested_slug>.py` does not exist,
+Rules:
+
+- The tab is edited during the day. Never cache yesterday's row count or assume
+  a fixed company list. Use `row_number` in reports.
+- `--probe-cache` makes later runs resume instead of re-probing the same 1,000
+  URLs. Keep the cache in `$run`; do not commit it.
+- `--probe-limit 50` probes at most 50 new rows. Increase it or run a second
+  pass when the first 50 are exhausted. Use `--probe-offset` only when you need
+  to skip ahead; cached rows are skipped automatically.
+- If the CSV fetch fails, retry once after 30 seconds. If it still fails, report
+  the exact error and stop.
+- Keep artifacts in `$run`, never in the repo.
+- The tab is much larger than the `scrape=TRUE` list. At the last audit it had
+  1,155 rows and only 13 TRUE. Treat that as a baseline, never a constant.
+
+Build the run plan from the JSON, not from memory:
+
+| Priority | Meaning | Action |
+|---|---|---|
+| P0 | `scrape=TRUE` | Must be `verify`, `register`, `build`, or `blocked` by end of run |
+| P1 | Known ATS, no scraper | Build in this run if capacity allows |
+| P2 | Unknown ATS | Probe/resolve; build or mark `manual` |
+| done | Covered, duplicate, or no URL | Verify if registered; do not rebuild |
+
+**Coverage wins over ATS detection.** If the suggested slug has no module,
 search `COMPANY_NAMES` for the sheet company name (case-insensitive, ignoring
-punctuation/spacing). If exactly one module maps to that display name, use that
-module. This is how an existing scraper such as `choa` is found even when its
-Phenom front end leaves `ats=unknown`. Only build a new scraper when no module
-covers the company.
+punctuation/spacing). If exactly one module maps to that display name, use it.
+This is how `choa`, `snapchat`, and similar front ends are found even when
+`ats=unknown`.
 
-- If `ats` is `unknown` **and no module covers the company**, inspect the
-  official page in Chrome (see Phase 5). Do not guess an endpoint and do not
-  scrape a JavaScript shell.
-- The sheet URL can be stale about the Workday pod. Trust the `--probe` result
-  (`workday.host`/`workday.site`), not the URL in the cell. For example, a sheet
-  URL on `wd1` may actually live on `wd5`, and a bare tenant host may resolve to
-  a different pod.
-- If the official URL is a Phenom/Eightfold front end, find the underlying ATS
-  from the page source or DevTools Network (filter for
-  `myworkdayjobs.com`, `greenhouse.io`, `ashbyhq.com`, `lever.co`,
-  `smartrecruiters.com`). Use the board URL, not the front end.
+## Phase 2 — Audit the deployed dashboard
 
-## Phase 3 — Implement missing or broken coverage
+The dashboard's **System Logs → Scraper Runs** tab is powered by
+`GET /api/stats/scraper-runs`. Use the helper for exact data and the browser for
+visual confirmation.
+
+### 2a. API audit (authoritative)
+
+```powershell
+python scripts/dashboard_audit.py `
+  --status partial,failure,interrupted,unavailable `
+  --show-errors 8 `
+  --json-out "$run\dashboard_problems_$stamp.json" `
+  --csv-out "$run\dashboard_problems_$stamp.csv"
+```
+
+Read the output:
+
+- `Status counts` — how many scrapers are in each status.
+- `Error clusters` — stable buckets such as `429_rate_limit`, `worker_crash`,
+  `workday_520`, `timeout`, `endpoint_missing`, `tls`, `auth`, `upstream_5xx`,
+  `parse`, `connection`.
+- `First errors by cluster` — representative scraper and message.
+- The CSV has one row per problem with `scraper_name`, `company`, `status`,
+  `cluster`, `jobs_added`, `jobs_updated`, `end_time`, `error_head`.
+
+At the last audit (2026-12-01) production had 142 partial and 82 failure rows;
+196 were `429_rate_limit` and 28 were `worker_crash`. Expect 429 to dominate
+until the Workday concurrency fix has run for a full cycle. Treat those numbers
+as a baseline, not a target.
+
+Also capture the healthy baseline:
+
+```powershell
+python scripts/dashboard_audit.py --status all `
+  --json-out "$run\dashboard_all_$stamp.json" --summary
+```
+
+### 2b. Dashboard UI (visual check)
+
+Open `http://170.9.227.112/#` in Chrome when browser control is available:
+
+1. Sidebar → **Login**. Enter the email and password from the local env file.
+2. Confirm the sidebar shows **System Logs** (admin only). If it does not, the
+   account is not admin; stop and report.
+3. Click **System Logs**.
+4. Open **Scraper Runs**. Read the status metric cards and the
+   **What each status means** expander.
+5. In **Show statuses**, select Failure, Partial, Interrupted, and Unavailable.
+6. Open **Error details** and compare the first lines with the API clusters.
+7. Open **System Info** if worker crashes or timeouts are high; check CPU,
+   memory, disk, and running processes.
+8. Open **API Logs**, **Dashboard Logs**, **Nginx Logs**, and **Postgres Logs**
+   only when the corresponding cluster needs it. These read server-local files;
+   the API audit does not replace them.
+9. Open **Scraper data output** only for a specific broken scraper. Do not click
+   "Fetch sample JSON for all scrapers" on a production dashboard unless the
+   user asks; it runs every scraper.
+
+If the browser is unavailable, use the API audit and ask the user for a log tab
+excerpt only when the API message is insufficient.
+
+### 2c. Status semantics
+
+| Status | Meaning | Required action |
+|---|---|---|
+| `success` | Jobs returned, no errors | Validate counts/dates; no fix |
+| `partial` | Jobs returned, some requests errored | Diagnose and fix; not healthy |
+| `empty` | Ran cleanly, no matching fresh roles | Check `board_check`; accept if board alive |
+| `unavailable` | ATS down/maintenance | Retry next cycle; fix if persistent |
+| `failure` | No jobs and errors, or crashed | Root-cause and fix or mark blocked |
+| `interrupted` | Process restarted mid-run | Check pool/worker stability |
+| `never_run` | Registered, no run yet | Wait for next cycle or verify locally |
+| `running` | In progress | Do not edit that scraper mid-run |
+
+## Phase 3 — Triage and fix production problems
+
+Work clusters first, not scraper-by-scraper. A single root cause often explains
+hundreds of rows.
+
+### 3a. `429_rate_limit`
+
+Symptom: many Workday scrapers, across unrelated tenants, end with
+`429 Client Error: Too Many Requests`. This is an IP-level rate limit, not 200
+separate scraper bugs.
+
+Fix order:
+
+1. Confirm the cluster is mostly Workday and spread across tenants.
+2. Confirm `app/scheduler/jobs.py` still uses
+   `WORKDAY_MAX_CONCURRENCY=2` and `SCRAPER_WORKERS=6`. If a recent change
+   raised them, lower them again.
+3. Confirm the pool still recycles workers with `max_tasks_per_child=8`.
+4. If 429 persists at concurrency 2, raise the shared retry budget in
+   `app/scrapers/__init__.py` to `total=6`, `status=6`, `backoff_factor=3`.
+   Keep `respect_retry_after_header=True` and keep
+   429/500/502/503/504/520 in `status_forcelist`.
+5. Do **not** add per-scraper sleeps or per-company retry code.
+6. Re-run 10 affected scrapers sequentially with `verify_scraper.py` and confirm
+   they no longer end in 429.
+7. Commit, push, let the deploy finish, wait for the next scheduled cycle, then
+   re-run `dashboard_audit.py`. Compare the cluster count before/after.
+
+If 429 persists at concurrency 2, serialize Workday scrapers in a dedicated
+queue or spread them across cycles. Do not disable retries, hide the error, or
+mark partial as success.
+
+### 3b. `worker_crash` / `BrokenProcessPool`
+
+Symptom: many unrelated scrapers fail at once with
+`worker failed: BrokenProcessPool`. One worker died and took the pool with it;
+most of those scrapers are collateral, not individually broken.
+
+Fix order:
+
+1. List every affected scraper from the CSV.
+2. Run each one standalone, sequentially:
+   `python scripts/verify_scraper.py <slug> --days 8`.
+3. If standalone succeeds, treat it as a pool/resource problem: confirm
+   `SCRAPER_WORKERS=6` and `max_tasks_per_child=8`. If a crash still breaks the
+   pool, add a retry pass that re-queues the remaining scrapers in a fresh pool
+   instead of marking them failed.
+4. If standalone crashes, fix that scraper first.
+5. Check **System Logs → System Info** for memory/CPU pressure.
+6. Do not report collateral failures as individual scraper bugs.
+
+### 3c. `workday_520` / `upstream_5xx`
+
+Transient Cloudflare/Workday maintenance. The shared adapter retries them. If a
+specific board stays 520 for more than two cycles, re-probe its tenant/host/site
+and confirm the board URL. Only then change the scraper.
+
+### 3d. `endpoint_missing` (404/410)
+
+The board moved or the site slug changed. Re-run the sheet probe for that row,
+update `API_URL`/`BASE_URL` from the live board, and verify. Do not guess a pod.
+
+### 3e. `timeout` / `connection`
+
+Lower concurrency, increase the per-request timeout, and avoid fetching detail
+pages that are not needed. If a single host is slow, isolate it; do not slow the
+whole pool.
+
+### 3f. `parse` / `KeyError` / `JSONDecodeError`
+
+The ATS response schema changed. Capture a sample response, update the parser,
+and add a focused test. Do not wrap the parser in a bare `except` that returns
+empty jobs.
+
+### 3g. `tls`
+
+Use `requests` with certifi. Do not disable verification. Re-test the host with
+`python -c "import requests; print(requests.get(url, timeout=30).status_code)"`.
+
+### 3h. `auth` / `403` / Cloudflare
+
+Stop and ask the user to open Chrome and provide the authenticated board URL or
+the JSON request from DevTools. Never ask for a password in chat and never
+hardcode credentials.
+
+### 3i. `empty` with a live board
+
+Accept it. Record `board_check.total` as proof the board is alive. Do not invent
+jobs. If `board_check.total=0`, open the board manually; if it is truly empty,
+report `empty board — needs confirmation`.
+
+### 3j. Recurring partials
+
+A partial that returns 100 jobs but one 429 is still a partial. Fix the 429 or
+record the exact residual error. Do not lower the bar to make the dashboard look
+green.
+
+## Phase 4 — Build missing coverage
+
+Process in this order: P0, then P1, then P2. Build in batches of up to 20 new
+scrapers per run so verification stays trustworthy; continue with another batch
+if time and rate limits allow.
 
 ### Workday (most common)
-
-Create `app/scrapers/<slug>.py`:
 
 ```python
 """<Company> jobs from its Workday board."""
@@ -132,15 +359,10 @@ def get_<slug>_jobs(roles, days=7):
     return fetch_workday_board_jobs(API_URL, BASE_URL, roles, days)
 ```
 
-Rules:
-
-- Use the exact tenant/host/site from `--probe`. Workday site slugs are
-  case-sensitive in URLs even when the API accepts a variant.
-- Do not add a custom date parser. The shared fetcher already prefers
-  `postedOn`, falls back to JSON-LD `datePosted`, and drops stale postings.
-- Do not add per-scraper retry code. The shared adapter handles 429/520.
-- If the board uses a non-default country/location facet, copy the pattern from
-  a recent scraper that needs it; otherwise keep `appliedFacets` empty.
+- Use the exact tenant/host/site from `--probe`, not the sheet cell if they
+  disagree. Workday pods move (`wd1` → `wd5`) and site slugs are case-sensitive.
+- Do not add a custom date parser; the shared fetcher prefers `postedOn`.
+- Do not add per-scraper retry code; the shared adapter handles 429/520.
 
 ### Non-Workday
 
@@ -162,8 +384,15 @@ Prefer the shared fetchers in `app/scrapers/ats_boards.py`:
 | BambooHR | `fetch_bamboohr_jobs(board, roles, days)` |
 | Eightfold | `fetch_eightfold_jobs(base_url, domain, roles, days)` |
 
-If the ATS is not listed, copy the closest existing scraper and keep the same
-job-dict shape. Every job needs at minimum:
+If the ATS is not in the table:
+
+1. Check whether an existing scraper already handles it.
+2. Find the public JSON endpoint from the live page/DevTools.
+3. Copy the closest scraper and keep the same job-dict shape.
+4. If there is no public endpoint and the page is a JavaScript shell, mark the
+   row `manual` with the reason. Do not scrape HTML that contains no jobs.
+
+Every job needs at minimum:
 
 ```python
 {
@@ -177,26 +406,33 @@ job-dict shape. Every job needs at minimum:
 }
 ```
 
+### Unknown ATS (`ats=unknown`)
+
+- Run the probe first. Many custom career sites embed Workday, Greenhouse,
+  Ashby, Lever, or SmartRecruiters.
+- If the page is a Phenom/Eightfold front end, search the page source and
+  DevTools Network for those board hosts. Use the board URL, not the front end.
+- If the probe is blocked by Cloudflare/login, mark `blocked` and ask the user
+  for an authenticated URL or DevTools request.
+- If no ATS is found, mark `manual`; do not guess an endpoint.
+
 ### Register the scraper
 
 Add the module name to `COMPANY_NAMES` in `app/scheduler/jobs.py` with the
-canonical display name from the sheet. The scheduler discovers scrapers
-automatically via `get_all_scrapers()`; no other registration is needed.
+canonical display name from the sheet. The scheduler discovers scrapers via
+`get_all_scrapers()`; no other registration is needed.
 
-- Only add the scraper to `companies_with_custom_roles` if it genuinely needs a
-  role list different from the default 22. Do not add `Model Engineer` there.
+- Only add a custom role list when the company genuinely needs different roles.
+  Do not add `Model Engineer` outside xAI.
 - If the module already has a display name, keep it unless you also add the old
-  name to `COMPANY_ALIASES`; otherwise existing rows split across two company
-  names.
-- For a duplicate board, point both module names at the same canonical display
-  name. If rows already exist under the old name, add the alias to
-  `app/company_aliases.py::COMPANY_ALIASES` so startup can heal them.
-- Do not change an existing scraper's `job_id` format just to make IDs prettier.
+  name to `COMPANY_ALIASES`; otherwise rows split across two company names.
+- For a duplicate board, point both modules at the same canonical display name
+  and alias any old name. Do not create duplicate scrapers.
+- Do not change an existing scraper's `job_id` format to make IDs prettier.
 
-## Phase 4 — Verify every selected portal
+## Phase 5 — Verify every changed and problem scraper
 
-For each new or changed scraper, and for every already-covered portal as a
-regression check:
+For each new or changed scraper, and each production problem you touched:
 
 ```powershell
 python scripts/verify_scraper.py <slug> --days 8 --check-urls 3 `
@@ -207,27 +443,24 @@ Read the JSON, not just the exit code.
 
 | Result | Meaning | Action |
 |---|---|---|
-| `success` | Jobs returned, dates in window, URLs 200 | Accept |
-| `empty`, `board_check.ok=true`, `board_check.total>0` | Live board, no fresh role matches | Accept; record board total; do not invent jobs |
-| `empty`, `board_check.total=0` | Board reachable but empty | Verify the site manually; if truly empty, report as "empty board — needs confirmation" |
-| `empty`, `board_check.ok=false` | Endpoint/site wrong or blocked | Fix the endpoint; do not mark verified |
-| `partial` | Jobs returned but errors or all URL checks failed | Inspect `error_lines` and `url_checks`; fix |
-| `failure` | Crash or no jobs with errors | Inspect `crash`, `error_lines`; fix |
+| `success` | Jobs, dates in window, URLs 200 | Accept |
+| `empty`, `board_check.ok=true`, `total>0` | Live board, no fresh role matches | Accept; record total |
+| `empty`, `board_check.total=0` | Board reachable but empty | Confirm manually; report |
+| `empty`, `board_check.ok=false` | Wrong endpoint or blocked | Fix; do not accept |
+| `partial` | Jobs but errors/URL failures | Inspect `error_lines`/`url_checks`; fix |
+| `failure` | Crash or no jobs with errors | Inspect `crash`/`error_lines`; fix |
 
 Additional checks:
 
-- `date_summary.older > 0` means the recency filter is leaking old jobs. Check
-  that the scraper uses `postedOn` and the shared Workday helpers.
-- `date_summary.missing > 0` means date parsing failed. Fix before accepting.
-- `duplicate_job_ids` across roles is expected: the same posting matches
-  multiple role searches and the DB upsert dedupes it. Duplicates within one
-  role are a bug.
-- `board_check.total` is the total live postings on the board, not the number
-  of AI/DS matches. Use it only to prove the board is alive. It is populated
-  for scrapers that expose a module-level `API_URL` (the shared Workday
-  wrapper); older scrapers return `null`, so verify those manually.
-- At most **3 fix/verify cycles per scraper**. After that, mark it `blocked`
-  with the exact error and move on.
+- `date_summary.older > 0` — recency filter is leaking old jobs. Confirm
+  `postedOn` and the shared Workday helpers.
+- `date_summary.missing > 0` — date parsing failed. Fix before accepting.
+- `duplicate_job_ids` across roles is expected; the DB upsert dedupes. Duplicates
+  within one role are a bug.
+- `board_check.total` is total live postings, not AI/DS matches. Use it only to
+  prove the board is alive.
+- `board_check` is populated for scrapers that expose a module-level `API_URL`
+  (the shared Workday wrapper). Older scrapers return `null`; verify manually.
 
 For a new scraper, also run the full role list once:
 
@@ -236,115 +469,127 @@ python scripts/verify_scraper.py <slug> --days 8 --full-roles --show-jobs 0 `
   --json-out "$run\verify_<slug>_full.json"
 ```
 
-Run full-role checks sequentially, never in parallel, to avoid Workday rate
-limits. If the full run is too slow or rate-limited, keep the smoke-role result
-and say so in the report.
+Run full-role checks sequentially, never in parallel, to avoid Workday 429s. If
+the full run is too slow, keep the smoke result and say so.
 
-## Phase 5 — Check live career pages and logs
+At most **3 fix/verify cycles per scraper**. After that, mark it `blocked` with
+the exact error and move on.
+
+## Phase 6 — Live career pages and logs
 
 For each new or changed scraper:
 
-1. Open 2–3 `job_url` samples in Chrome (or ask the user to open them if
-   Chrome control is unavailable).
-2. Confirm the visible title, location, and posting date match the scraper
-   output. Workday pages render with JavaScript, so an empty `<title>` is
-   normal; compare the visible page and URL path instead.
-3. Search the company career site for the same role and compare the result
-   count/titles. A scraper returning jobs the site does not show is a bug.
-4. Check the logs:
+1. Open 2–3 `job_url` samples in Chrome (or ask the user if browser control is
+   unavailable).
+2. Confirm the visible title, location, and posting date match the scraper.
+   Workday renders with JavaScript; an empty `<title>` is normal. Compare the
+   visible page and URL path.
+3. Search the company career site for the same role and compare counts/titles.
+   Jobs the site does not show are a bug.
+4. Check the local log if it exists:
 
 ```powershell
 Get-Content -Tail 300 job_tracker.log -ErrorAction SilentlyContinue |
   Select-String -Pattern "<slug>|ERROR|Traceback|429|520"
 ```
 
-- Expected 429/520 retries that eventually succeed are not failures; judge the
-  final result.
-- If the log file does not exist, say so and rely on `verify_scraper` output.
-- If a portal needs login, 2FA, or a Cloudflare challenge, stop and ask the
-  user to open Chrome and provide the authenticated board URL or the JSON
-  request from DevTools. Never ask for a password in chat and never hardcode
-  credentials.
+5. Check the deployed logs in **System Logs → API Logs / Dashboard Logs** when
+   the local log is absent or the issue is production-only.
 
-## Phase 6 — Tests and cleanup
+Expected 429/520 retries that eventually succeed are not failures; judge the
+final result. If a portal needs login, 2FA, or Cloudflare, stop and ask the
+user for the authenticated board URL or DevTools request.
+
+## Phase 7 — Tests and cleanup
 
 ```powershell
-python -m compileall -q app\scrapers\<slug>.py app\scheduler\jobs.py
+python -m compileall -q app\scrapers\<slug>.py app\scheduler\jobs.py app\scrapers\__init__.py
 python -m pytest -q tests/test_new_scrapers.py
 ```
 
-- If you changed `scripts/job_portal_sheet.py` or `scripts/verify_scraper.py`,
-  run their tests too.
+- If you changed `scripts/job_portal_sheet.py`, `scripts/dashboard_audit.py`, or
+  `scripts/verify_scraper.py`, run their tests too.
 - Run `python -m pytest -q -m "not api"` when time allows.
-- Remove any temporary probe/debug scripts from the repo. Keep artifacts in
-  `$run`.
+- Remove temporary probe/debug scripts from the repo. Keep artifacts in `$run`.
 - Review `git diff --stat` and `git diff` before committing. Do not commit
-  generated reports, CSVs, logs, or credentials.
+  generated reports, CSVs, logs, probe caches, or credentials.
 
-## Phase 7 — Commit and push
+## Phase 8 — Commit, push, deploy
 
 ```powershell
 git status --short
-git add app/scrapers/<slug>.py app/scheduler/jobs.py app/company_aliases.py tests/
-git commit -m "Add <Company> scraper from Job Portal sheet"
+git add app/scrapers/<slug>.py app/scheduler/jobs.py app/company_aliases.py tests/ scripts/
+git commit -m "Add <Company> scraper and fix dashboard scraper health"
 git push
 ```
 
-- Commit only the production changes and tests. Do not commit `$run` artifacts.
-- If the push triggers a deploy workflow, let it run; do not manually deploy
-  unless the user asks.
-- If there are no code changes, do not create an empty commit. Report "no new
-  portals" and the verification results.
+- Commit only production changes and tests.
+- If the push triggers the deploy workflow, let it run. Check it reached
+  production before claiming success.
+- If there are no code changes, do not create an empty commit. Report coverage
+  and status results.
+- After deploy, wait for the next scheduled cycle before re-auditing production.
+  New scrapers show `never_run` until then; that is not a failure.
 
-## Phase 8 — Report
-
-Return a concise report in this shape:
+## Phase 9 — Report
 
 ```markdown
 ## Daily Job Portal Report — YYYY-MM-DD
 
-Source: Job Portal tab, <N> rows, <M> with scrape=TRUE.
-Coverage: <C> covered, <B> built, <R> registered, <D> duplicate-mapped, <X> blocked.
+Source: Job Portal tab, <N> rows, <M> usable URLs, <T> with scrape=TRUE.
+Coverage: <C> covered (<rate>%), <B> built, <R> registered, <D> duplicate-mapped,
+<M> manual, <X> blocked, <U> no URL.
+Production: <registered> registered, <success>/<partial>/<empty>/<failure>/
+<unavailable>/<interrupted>/<never_run>; problems before → after.
 
 | Row | Company | ATS | Action | Status | Jobs | Board total | Notes |
 |---:|---|---|---|---|---:|---:|---|
-| 1724 | ... | Workday | verify | success | 13 | 240 | ... |
 
 Verification:
-- <slug>: success/empty/partial/failure, date summary, URL checks
+- <slug>: success/empty/partial/failure, dates, URL checks
 - Live-page spot checks: <what was compared>
+
+Production fixes:
+- <cluster>: <before count> → <after count>, <root cause and change>
+- <scraper>: <error> → <fix/result>
 
 Changes:
 - <files added/changed>
-- Commit <sha> pushed to <branch>
+- Commit <sha> pushed to <branch>; deploy <status>
 
 Sheet updates:
-- <path to sheet_updates.csv> (not applied) or "applied via <tool>"
+- <path to updates CSV> (not applied) or "applied via <tool>"
 
 Blocked:
 - <company>: <exact reason and what the user must provide>
+
+Remaining coverage:
+- <count> P1 known-ATS rows, <count> P2 unknown rows, <count> no-URL rows.
 ```
 
-Use `empty (live board)` for legitimate empty results, never "success" with
-fabricated counts. If a portal is blocked, say exactly what is needed (Chrome
-session, authenticated URL, credentials via environment variable, etc.).
+Use `empty (live board)` for legitimate empty results. Never report `success`
+with fabricated counts. If a portal is blocked, say exactly what is needed.
 
-## Fast path (no new portals)
+## Fast path (no new portals, no problems)
 
-If every `scrape=TRUE` row already has a registered scraper:
+If coverage is unchanged and production has no partial/failure:
 
-1. Run `verify_scraper.py` for all selected portals with the smoke roles.
-2. Spot-check any scraper that returns `empty`, `partial`, or `failure`.
-3. Run the tests.
-4. Report. Do not commit unless you changed something.
+1. Run the full-sheet coverage audit.
+2. Run `dashboard_audit.py --status all`.
+3. Spot-check any `empty`/`unavailable`/`never_run` scraper.
+4. Run the tests.
+5. Report. Do not commit unless you changed something.
 
 ## Stop conditions
 
 Stop and ask the user when:
 
 - The sheet is unreachable after two attempts.
+- The credential file is missing, login fails, or the account is not admin.
 - A portal requires login, 2FA, or a browser challenge you cannot pass.
-- A board is reachable but returns zero total postings; confirm with the user
-  before declaring it permanently empty.
+- A board is reachable but returns zero total postings; confirm before calling
+  it permanently empty.
 - The worktree contains unrelated uncommitted changes.
 - A scraper still fails after three fix/verify cycles.
+- A production fix would require destructive database changes or a global
+  `job_id` relabel.

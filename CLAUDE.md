@@ -38,14 +38,19 @@ alembic revision --autogenerate -m "description"
 
 Run `/daily-job-portals` in a fresh session, or paste
 `.claude/commands/daily-job-portals.md`. It reads only the Job Portal tab,
-verifies every `scrape=TRUE` portal, and adds or updates scraper coverage.
+inventories every portal (`scrape=TRUE` first), audits the deployed dashboard's
+scraper statuses, and adds or updates scraper coverage.
 
 Helper commands:
 
 ```bash
-python scripts/job_portal_sheet.py --scrape true --probe --summary
+python scripts/job_portal_sheet.py --scrape all --coverage --probe --summary
+python scripts/dashboard_audit.py --summary
 python scripts/verify_scraper.py <slug> --days 8 --check-urls 3
 ```
+
+Dashboard credentials are read from `~/.job_tracker/dashboard.env`; never
+commit that file.
 
 ## Architecture
 

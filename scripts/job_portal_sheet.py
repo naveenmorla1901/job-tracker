@@ -14,6 +14,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import html as html_module
 import io
@@ -21,6 +22,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -48,6 +50,10 @@ COLUMNS = [
     "filter",
     "scrape",
 ]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SCRAPERS_DIR = REPO_ROOT / "app" / "scrapers"
+DEFAULT_SCHEDULER = REPO_ROOT / "app" / "scheduler" / "jobs.py"
 
 
 def _cell(row: list[str], index: int) -> str:
@@ -173,58 +179,132 @@ def _discover_workday_site(tenant: str, host: str, company: str = "") -> dict:
     return {}
 
 
+def _query_value(url: str, key: str) -> str | None:
+    from urllib.parse import parse_qs
+    values = parse_qs(urlparse(url).query).get(key)
+    return values[0] if values else None
+
+
+def _path_slug(parts: list[str], marker: str, offset: int = 1) -> str | None:
+    lower = [part.lower() for part in parts]
+    if marker not in lower:
+        return None
+    index = lower.index(marker) + offset
+    return parts[index].lower() if index < len(parts) else None
+
+
 def _ats(url: str) -> tuple[str, str | None]:
-    """Return (ats_name, suggested_slug) from an official careers URL."""
-    host = (urlparse(url).hostname or "").lower()
-    path = [part for part in urlparse(url).path.split("/") if part]
+    """Return (ats_name, board_slug) from an official careers URL.
+
+    The slug must identify the employer's board, not a generic path segment.
+    Getting this wrong creates false duplicate boards and modules named
+    ``careers`` or ``hcmui``.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
 
     workday = _workday_parts(url)
     if workday:
         return "workday", workday["tenant"].lower()
 
-    patterns = [
-        ("greenhouse", "greenhouse.io", 0),
-        ("lever", "lever.co", 0),
-        ("ashby", "ashbyhq.com", 0),
-        ("smartrecruiters", "smartrecruiters.com", 0),
-        ("rippling", "rippling.com", 0),
-        ("gem", "gem.com", 0),
-        ("successfactors", "successfactors.com", 0),
-        ("talentbrew", "jobs2web.com", 0),
-        ("oracle_hcm", "oraclecloud.com", 0),
-        ("taleo", "taleo.net", 0),
-        ("breezy", "breezy.hr", 0),
-        ("bamboohr", "bamboohr.com", 0),
-        ("eightfold", "eightfold.ai", 0),
-        ("icims", "icims.com", 0),
-        ("jobvite", "jobvite.com", 0),
-        ("avature", "avature.net", 0),
-        ("adp", "workforcenow.adp.com", 0),
-        ("dayforce", "dayforcehcm.com", 0),
-        ("ultipro", "ultipro.com", 0),
-        ("cornerstone", "csod.com", 0),
-        ("jobdiva", "jobdiva.com", 0),
-        ("jazzhr", "applytojob.com", 0),
-        ("teamtailor", "teamtailor.com", 0),
-        ("workable", "workable.com", 0),
-        ("paylocity", "paylocity.com", 0),
-        ("brassring", "brassring.com", 0),
-        ("phenom", "phenompeople.com", 0),
-    ]
-    for name, needle, _ in patterns:
-        if needle in host:
-            slug = path[0].lower() if path else None
-            return name, slug
+    if "greenhouse.io" in host:
+        slug = _query_value(url, "for") if "embed" in [p.lower() for p in parts] else (
+            parts[0] if parts else None
+        )
+        return "greenhouse", slug.lower() if slug else None
 
-    # Common ATS URLs whose board slug is the first path segment.
-    if "greenhouse.io" in host and len(path) >= 1:
-        return "greenhouse", path[0].lower()
-    if "lever.co" in host and len(path) >= 1:
-        return "lever", path[0].lower()
-    if "ashbyhq.com" in host and len(path) >= 1:
-        return "ashby", path[0].lower()
-    if "smartrecruiters.com" in host and len(path) >= 1:
-        return "smartrecruiters", path[0].lower()
+    if "lever.co" in host:
+        return "lever", parts[0].lower() if parts else None
+
+    if "ashbyhq.com" in host:
+        return "ashby", parts[0].lower() if parts else None
+
+    if "smartrecruiters.com" in host:
+        return "smartrecruiters", parts[0].lower() if parts else None
+
+    if "rippling.com" in host:
+        return "rippling", parts[0].lower() if parts else None
+
+    if "gem.com" in host:
+        return "gem", parts[0].lower() if parts else None
+
+    if host.endswith(".bamboohr.com"):
+        return "bamboohr", host.split(".")[0]
+
+    if host.endswith(".breezy.hr"):
+        return "breezy", host.split(".")[0]
+
+    if host.endswith(".teamtailor.com"):
+        return "teamtailor", host.split(".")[0]
+
+    if host.endswith(".applytojob.com"):
+        return "jazzhr", host.split(".")[0]
+
+    if host.endswith(".icims.com"):
+        return "icims", host.split(".")[0]
+
+    if host.endswith(".ultipro.com"):
+        # recruiting.ultipro.com/<COMPANY_CODE>/JobBoard/...
+        return "ultipro", parts[0].lower() if parts else None
+
+    if "jobvite.com" in host:
+        return "jobvite", parts[0].lower() if parts else None
+
+    if "workable.com" in host:
+        if host.startswith("apply."):
+            return "workable", parts[0].lower() if parts else None
+        return "workable", host.split(".")[0]
+
+    if "dayforcehcm.com" in host:
+        # jobs.dayforcehcm.com/en-US/<company>/CANDIDATEPORTAL
+        lower = [part.lower() for part in parts]
+        if "candidateportal" in lower:
+            index = lower.index("candidateportal")
+            candidates = parts[index - 1::-1] if index else parts[index + 1:]
+            for candidate in candidates:
+                lowered = candidate.lower()
+                if lowered in ("candidateportal", "en-us", "en-ca", "fr-ca"):
+                    continue
+                return "dayforce", lowered
+        return "dayforce", parts[-1].lower() if parts else None
+
+    if "oraclecloud.com" in host:
+        return "oracle_hcm", _path_slug(parts, "sites")
+
+    if "taleo.net" in host:
+        return "taleo", _path_slug(parts, "careersection")
+
+    if "eightfold.ai" in host:
+        return "eightfold", host.split(".")[0]
+
+    if "workforcenow.adp.com" in host:
+        return "adp", (_query_value(url, "cid") or "").lower() or None
+
+    if "paylocity.com" in host:
+        return "paylocity", parts[-1].lower() if parts else None
+
+    if "jobdiva.com" in host:
+        # The board is identified by query tokens, not a readable slug.
+        return "jobdiva", None
+
+    if "successfactors.com" in host:
+        return "successfactors", None
+
+    if "jobs2web.com" in host:
+        return "talentbrew", None
+
+    if "brassring.com" in host:
+        return "brassring", None
+
+    if "csod.com" in host:
+        return "cornerstone", None
+
+    if "avature.net" in host:
+        return "avature", None
+
+    if "phenompeople.com" in host:
+        return "phenom", None
 
     return "unknown", None
 
@@ -361,6 +441,228 @@ def parse_rows(text: str) -> list[dict]:
     return portals
 
 
+def load_company_names(path: str | Path = DEFAULT_SCHEDULER) -> dict[str, str]:
+    """Read COMPANY_NAMES from the scheduler without importing APScheduler."""
+    target = Path(path)
+    if not target.exists():
+        return {}
+    tree = ast.parse(target.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if any(isinstance(item, ast.Name) and item.id == "COMPANY_NAMES" for item in node.targets):
+            try:
+                return ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                return {}
+    return {}
+
+
+def _module_names(directory: str | Path = DEFAULT_SCRAPERS_DIR) -> set[str]:
+    """Return modules that actually export ``get_<name>_jobs``.
+
+    Utility modules such as ``base`` or ``workday_utils`` live in the same
+    folder and must not be mistaken for company scrapers.
+    """
+    target = Path(directory)
+    if not target.exists():
+        return set()
+    names = set()
+    for path in target.glob("*.py"):
+        if path.name == "__init__.py" or path.name.startswith("_"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if re.search(rf"^def get_{re.escape(path.stem)}_jobs\s*\(", text, re.M):
+            names.add(path.stem)
+    return names
+
+
+def _normalize_company(value: str) -> str:
+    value = (value or "").lower().replace("&", " and ")
+    value = re.sub(r"['’]", "", value)
+    return re.sub(r"[^a-z0-9]+", "", value)
+
+
+def _board_key(portal: dict) -> str | None:
+    """A stable identity for a job board, used to find duplicate sheet rows."""
+    ats = portal.get("ats")
+    if not ats or ats == "unknown":
+        return None
+
+    if ats == "workday":
+        workday = portal.get("workday") or {}
+        tenant = (workday.get("tenant") or "").lower()
+        host = (workday.get("host") or "").lower()
+        site = (workday.get("site") or "").lower()
+        if tenant and host and site:
+            return f"workday|{tenant}|{host}|{site}"
+        return None
+
+    url = portal.get("careers_url")
+    parsed = urlparse(url) if url else None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    path = parsed.path.rstrip("/").lower() if parsed else ""
+
+    if ats == "jobdiva":
+        token = _query_value(url, "a") if url else None
+        return f"jobdiva|{token or host}" if (token or host) else None
+
+    # These ATSs use a generic site label (careers, hcmui, CX_1, ...). The host
+    # is what identifies the employer's board.
+    if ats in {
+        "oracle_hcm", "successfactors", "talentbrew", "brassring",
+        "cornerstone", "avature", "phenom",
+    }:
+        return f"{ats}|{host}|{path}" if host else None
+
+    slug = (portal.get("suggested_slug") or "").strip().lower()
+    if slug:
+        return f"{ats}|{slug}"
+    if host:
+        return f"{ats}|{host}|{path}"
+    return None
+
+
+def annotate_coverage(
+    portals: list[dict],
+    company_names: dict[str, str] | None = None,
+    module_names: set[str] | None = None,
+) -> list[dict]:
+    """Annotate every portal with its scraper coverage and next action.
+
+    The annotation is intentionally conservative: a portal is ``covered`` only
+    when one module is both discoverable (a file in ``app/scrapers``) and
+    registered in ``COMPANY_NAMES``. A company-name match can rescue a portal
+    whose URL does not expose its ATS, which is how front ends such as Phenom
+    or a custom careers page still map to an existing scraper.
+    """
+    company_names = company_names if company_names is not None else load_company_names()
+    module_names = module_names if module_names is not None else _module_names()
+
+    by_display: dict[str, list[str]] = {}
+    for slug, display in company_names.items():
+        by_display.setdefault(_normalize_company(display), []).append(slug)
+
+    for portal in portals:
+        slug = (portal.get("suggested_slug") or _slugify(portal.get("company", ""))).strip()
+        matches = by_display.get(_normalize_company(portal.get("company", "")), [])
+        match_source = "slug"
+        if slug not in company_names and slug not in module_names and len(matches) == 1:
+            slug = matches[0]
+            match_source = "display"
+
+        module_exists = slug in module_names
+        registered = slug in company_names
+        portal["effective_slug"] = slug
+        portal["match_source"] = match_source
+        portal["module_exists"] = module_exists
+        portal["registered"] = registered
+
+        probe = portal.get("probe") or {}
+        probe_error = (probe.get("error") or "").lower()
+        probe_limited = probe_error in ("probe limit reached", "before probe offset")
+
+        if not portal.get("careers_url", "").startswith("http"):
+            coverage, action = "no-url", "no-url"
+        elif module_exists and registered:
+            coverage, action = "covered", "verify"
+        elif module_exists:
+            coverage, action = "module-only", "register"
+        elif registered:
+            coverage, action = "registered-only", "build"
+        elif portal.get("ats") == "unknown":
+            if probe and probe.get("ok") is False and not probe_limited:
+                coverage, action = "blocked", "blocked"
+            elif probe and probe.get("ok"):
+                coverage, action = "manual", "manual"
+            else:
+                coverage, action = "needs-probe", "probe"
+        else:
+            coverage, action = "missing", "build"
+
+        portal["coverage"] = coverage
+        portal["action"] = action
+        if coverage == "covered":
+            portal["priority"] = "done"
+        elif (portal.get("scrape") or "").strip().upper() == "TRUE":
+            portal["priority"] = "P0"
+        elif portal.get("ats") != "unknown":
+            portal["priority"] = "P1"
+        else:
+            portal["priority"] = "P2"
+
+    # A board shared by two rows should produce one scraper and one canonical
+    # company name, not a duplicate module.
+    seen: dict[str, dict] = {}
+    for portal in portals:
+        key = _board_key(portal)
+        if not key:
+            continue
+        canonical = seen.get(key)
+        if canonical is None:
+            seen[key] = portal
+            continue
+        portal["duplicate_of"] = canonical.get("row_number")
+        portal["canonical_company"] = canonical.get("company")
+        portal["canonical_slug"] = canonical.get("effective_slug")
+        portal["coverage"] = "duplicate-board"
+        portal["action"] = "map-duplicate"
+        portal["priority"] = "done"
+    return portals
+
+
+def coverage_summary(portals: list[dict]) -> dict:
+    actions = Counter(portal.get("action", "unknown") for portal in portals)
+    priorities = Counter(portal.get("priority", "unknown") for portal in portals)
+    total = len(portals)
+    covered = sum(1 for portal in portals if portal.get("coverage") == "covered")
+    usable = sum(1 for portal in portals if (portal.get("careers_url") or "").startswith("http"))
+    return {
+        "total": total,
+        "usable_urls": usable,
+        "covered": covered,
+        "coverage_rate": round(covered / total * 100, 1) if total else 0.0,
+        "actions": dict(actions),
+        "priorities": dict(priorities),
+    }
+
+
+def _apply_probe(portal: dict, probe: dict) -> None:
+    portal["probe"] = probe
+    if probe.get("workday"):
+        portal["ats"] = "workday"
+        portal["workday"] = probe["workday"]
+        portal["suggested_slug"] = probe["workday"]["tenant"].lower()
+    elif probe.get("ats"):
+        portal["ats"] = probe["ats"]
+        if probe.get("slug"):
+            portal["suggested_slug"] = probe["slug"]
+
+
+def _load_probe_cache(path: str | None) -> dict:
+    if not path:
+        return {}
+    target = Path(path)
+    if not target.exists():
+        return {}
+    try:
+        content = json.loads(target.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def _save_probe_cache(path: str | None, cache: dict) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def _matches_scrape(portal: dict, mode: str) -> bool:
     value = (portal.get("scrape") or "").strip().upper()
     if mode == "all":
@@ -395,7 +697,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     parser.add_argument("--updates-out", help="CSV diff of row_number/company/date_updated")
     parser.add_argument("--probe", action="store_true", help="Fetch selected careers pages to detect their ATS")
-    parser.add_argument("--probe-limit", type=int, default=50)
+    parser.add_argument("--probe-limit", type=int, default=50, help="New probes per run; 0 means all")
+    parser.add_argument("--probe-offset", type=int, default=0, help="Skip this many selected rows before probing")
+    parser.add_argument("--probe-cache", help="JSON file of previous probe results, keyed by careers URL")
+    parser.add_argument("--coverage", action="store_true", help="Annotate every row with scraper coverage and action")
     parser.add_argument("--summary", action="store_true", help="Print a compact table instead of JSON")
     parser.add_argument("--url", default=CSV_URL)
     args = parser.parse_args(argv)
@@ -414,20 +719,29 @@ def main(argv: list[str] | None = None) -> int:
     portals = parse_rows(text)
     selected = [portal for portal in portals if _matches_scrape(portal, args.scrape)]
 
+    probe_cache = _load_probe_cache(args.probe_cache)
     if args.probe:
-        for portal in selected[: args.probe_limit]:
+        limit = len(selected) if args.probe_limit <= 0 else args.probe_limit
+        new_probes = 0
+        for index, portal in enumerate(selected):
+            if index < args.probe_offset:
+                portal["probe"] = {"ok": False, "error": "before probe offset"}
+                continue
+            cached = probe_cache.get(portal["careers_url"])
+            if cached:
+                _apply_probe(portal, cached)
+                continue
+            if new_probes >= limit:
+                portal["probe"] = {"ok": False, "error": "probe limit reached"}
+                continue
             probe = _probe(portal["careers_url"])
-            portal["probe"] = probe
-            if probe.get("workday"):
-                portal["ats"] = "workday"
-                portal["workday"] = probe["workday"]
-                portal["suggested_slug"] = probe["workday"]["tenant"].lower()
-            elif probe.get("ats"):
-                portal["ats"] = probe["ats"]
-                if probe.get("slug"):
-                    portal["suggested_slug"] = probe["slug"]
-        for portal in selected[args.probe_limit:]:
-            portal["probe"] = {"ok": False, "error": "probe limit reached"}
+            probe_cache[portal["careers_url"]] = probe
+            new_probes += 1
+            _apply_probe(portal, probe)
+        _save_probe_cache(args.probe_cache, probe_cache)
+
+    if args.coverage:
+        annotate_coverage(selected)
 
     payload = {
         "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -438,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         "selected_rows": len(selected),
         "portals": selected,
     }
+    if args.coverage:
+        payload["coverage"] = coverage_summary(selected)
 
     if args.json_out:
         _write_json(args.json_out, payload)
@@ -445,7 +761,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.csv_out:
         fields = [
             "row_number", "company", "careers_url", "date_updated", "filter",
-            "scrape", "ats", "suggested_slug",
+            "scrape", "ats", "suggested_slug", "effective_slug", "module_exists",
+            "registered", "coverage", "action", "priority", "duplicate_of",
         ]
         _write_csv(args.csv_out, selected, fields)
 
@@ -470,13 +787,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.summary:
         print(f"Job Portal rows: {len(portals)} total, {len(selected)} selected (scrape={args.scrape})")
-        print(f"{'row':>5}  {'company':<42} {'ats':<13} {'host':<6} {'site':<26} scrape")
-        for portal in selected:
-            workday = portal.get("workday") or {}
+        if args.coverage:
+            summary = payload["coverage"]
             print(
-                f"{portal['row_number']:>5}  {portal['company'][:42]:<42} "
-                f"{portal['ats']:<13} {workday.get('host') or '-':<6} "
-                f"{workday.get('site') or '-':<26} {portal['scrape']}"
+                f"Coverage: {summary['covered']}/{summary['total']} rows "
+                f"({summary['coverage_rate']}%), {summary['usable_urls']} usable URLs"
+            )
+            print("Actions: " + ", ".join(
+                f"{key}={value}" for key, value in sorted(summary["actions"].items())
+            ))
+        print(f"{'row':>5}  {'company':<38} {'ats':<12} {'coverage':<14} {'action':<12} {'prio':<5} scrape")
+        for portal in selected:
+            print(
+                f"{portal['row_number']:>5}  {portal['company'][:38]:<38} "
+                f"{portal.get('ats', '-'):<12} {portal.get('coverage', '-'):<14} "
+                f"{portal.get('action', '-'):<12} {portal.get('priority', '-'):<5} {portal['scrape']}"
             )
     else:
         print(json.dumps(payload, indent=2, ensure_ascii=False))

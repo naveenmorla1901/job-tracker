@@ -36,6 +36,10 @@ ENV/
 logs/
 job_tracker.log
 
+# Local dashboard credentials
+dashboard.env
+.job_tracker/
+
 # IDE - Cursor
 .cursor/
 

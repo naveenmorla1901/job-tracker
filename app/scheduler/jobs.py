@@ -694,9 +694,11 @@ def run_all_scrapers(days_back=7):
     errors stay attributed to the right scraper). Results come back here and
     are written to the database one at a time. Each scraper talks to a
     different company's site, so parallelism doesn't raise per-site load.
-    SCRAPER_WORKERS sets the pool size (default 10, about 75 MB each; mostly network-bound).
-    Workday rate-limits by client IP across all tenants, so every worker shares one
-    budget of WORKDAY_MAX_CONCURRENCY (default 8) in-flight Workday requests.
+    SCRAPER_WORKERS sets the pool size (default 6, about 75 MB each; mostly
+    network-bound). Workday rate-limits by client IP across all tenants, so
+    every worker shares one budget of WORKDAY_MAX_CONCURRENCY (default 2)
+    in-flight Workday requests. Workers are recycled periodically so a slow
+    memory leak in one scraper cannot take down the whole pool.
     """
     started = datetime.now(timezone.utc)
     reset_global_stats()
@@ -710,14 +712,15 @@ def run_all_scrapers(days_back=7):
         db.close()
 
     names = list(get_all_scrapers())
-    workers = max(1, int(os.getenv("SCRAPER_WORKERS", "10")))
+    workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
     logger.info(f"Running {len(names)} scrapers with {workers} workers...")
 
     # spawn, not fork: the API process has live threads and DB connections
     context = multiprocessing.get_context("spawn")
-    workday_slots = context.BoundedSemaphore(max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "8"))))
+    workday_slots = context.BoundedSemaphore(max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2"))))
     with ProcessPoolExecutor(
         max_workers=workers, mp_context=context,
+        max_tasks_per_child=8,
         initializer=set_workday_slots, initargs=(workday_slots,),
     ) as pool:
         futures = {
