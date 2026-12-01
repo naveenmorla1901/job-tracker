@@ -424,6 +424,7 @@ COMPANY_NAMES = {
     "battelle": "Battelle",
     "nirvana": "Nirvana Insurance",
     "pathrobotics": "Path Robotics",
+    "emplifi": "Emplifi",
 }
 
 
