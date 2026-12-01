@@ -418,6 +418,7 @@ COMPANY_NAMES = {
     "quantumhealth": "Quantum Health",
     "elevancehealth": "Elevance Health",
     "beambenefits": "Beam Benefits",
+    "forgebiologics": "Forge Biologics",
 }
 
 
