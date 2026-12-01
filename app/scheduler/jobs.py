@@ -370,7 +370,28 @@ COMPANY_NAMES = {
     "g2crowd": "G2",
     "haus": "Haus",
     "qumulo": "Qumulo",
-    "sensortower": "Sensor Tower"
+    "sensortower": "Sensor Tower",
+    # Columbus Companies tab — public ATS boards.
+    "assent": "Assent",
+    "branchinsurance": "Branch Insurance",
+    "abinbev": "Anheuser-Busch",
+    "captech": "CapTech Consulting",
+    "candid": "Candid",
+    "arcos": "ARCOS",
+    "finitestate": "Finite State",
+    "triplewhale": "Triple Whale",
+    "telusdigital": "TELUS Digital",
+    "smith": "Smith",
+    "niobium": "Niobium Microsystems",
+    "northwoods": "Northwoods",
+    "fmx": "FMX",
+    "irthsolutions": "Irth Solutions",
+    "mihomes": "M/I Homes",
+    "telligen": "Telligen Tech",
+    "intelliguard": "Intelliguard",
+    "lucy": "Lucy AI",
+    "igsenergy": "IGS Energy",
+    "scotts": "Scotts Miracle-Gro",
 }
 
 

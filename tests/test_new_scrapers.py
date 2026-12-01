@@ -425,6 +425,54 @@ def test_bamboohr_fetcher_maps_active_openings(monkeypatch):
     assert jobs[0]["description"] == "Python PyTorch computer vision"
 
 
+def test_workable_fetcher_filters_by_role_and_date(monkeypatch):
+    published = datetime.now(timezone.utc).date().isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
+    payload = {
+        "name": "Acme",
+        "jobs": [
+            {
+                "title": "Data Scientist",
+                "shortcode": "ABC123",
+                "employment_type": "Full-time",
+                "telecommuting": False,
+                "url": "https://apply.workable.com/j/ABC123",
+                "published_on": published,
+                "city": "Columbus",
+                "state": "OH",
+                "country": "United States",
+            },
+            {
+                "title": "Accountant",
+                "shortcode": "ACC1",
+                "employment_type": "Full-time",
+                "url": "https://apply.workable.com/j/ACC1",
+                "published_on": published,
+                "city": "Columbus",
+                "state": "OH",
+                "country": "United States",
+            },
+            {
+                "title": "Data Scientist",
+                "shortcode": "OLD1",
+                "employment_type": "Full-time",
+                "url": "https://apply.workable.com/j/OLD1",
+                "published_on": old,
+                "city": "Columbus",
+                "state": "OH",
+                "country": "United States",
+            },
+        ],
+    }
+
+    monkeypatch.setattr(ats_boards.requests, "get", lambda *a, **k: _FakeResponse(payload))
+
+    result = ats_boards.fetch_workable_jobs("acme", ["Data Scientist"], days=7)
+    jobs = result["Data Scientist"]
+    assert [job["job_id"] for job in jobs] == ["ABC123"]
+    assert jobs[0]["location"] == "Columbus, OH, United States"
+
+
 def test_greenhouse_fetcher_fetches_descriptions_only_for_matches(monkeypatch):
     published = datetime.now(timezone.utc).isoformat()
     old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()

@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
-SuccessFactors, TalentBrew). Each fetcher returns the project's common job
-schema grouped by role.
+SuccessFactors, TalentBrew, Workable, iCIMS). Each fetcher returns the
+project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
 """
@@ -1218,4 +1218,195 @@ def fetch_eightfold_jobs(base_url, domain, roles, days=7):
             })
     if failures:
         print(f"Error fetching {len(failures)} Eightfold job detail(s): {failures[0]}")
+    return _by_role(jobs, roles, days)
+
+
+# --- Workable widget ---------------------------------------------------------
+
+def fetch_workable_jobs(account, roles, days=7):
+    """Jobs from https://apply.workable.com/<account> via the public widget API."""
+    response = requests.get(
+        f"https://apply.workable.com/api/v1/widget/accounts/{account}",
+        headers=HEADERS,
+        timeout=30,
+    )
+    response.raise_for_status()
+    jobs = []
+    for posting in response.json().get("jobs", []):
+        posted = _parse_iso(posting.get("published_on") or posting.get("created_at"))
+        location = ", ".join(
+            part for part in (
+                posting.get("city"),
+                posting.get("state"),
+                posting.get("country"),
+            ) if part
+        ) or ("Remote" if posting.get("telecommuting") else "N/A")
+        jobs.append({
+            "job_title": posting.get("title", "N/A"),
+            "job_id": str(posting.get("shortcode") or posting.get("code") or ""),
+            "location": location,
+            "job_url": posting.get("url") or posting.get("shortlink") or "N/A",
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": posting.get("employment_type") or "N/A",
+            "description": "N/A",
+            "_posted": posted,
+        })
+    return _by_role(jobs, roles, days)
+
+
+# --- iCIMS -------------------------------------------------------------------
+
+_ICIMS_JOB_HREF = re.compile(r"/jobs/(\d+)/([^/?#]+)/job", re.I)
+_ICIMS_POSTED_RE = re.compile(
+    r"Posted Date\s+(.+?)(?:\(|$)",
+    re.I,
+)
+
+
+def _icims_parse_list(html, base_url):
+    """Extract (job_id, title, url) tuples from an iCIMS search results page."""
+    soup = BeautifulSoup(html, "html.parser")
+    found = []
+    seen = set()
+    for anchor in soup.select("a.iCIMS_Anchor, .iCIMS_JobsTable a, a[href*='/jobs/']"):
+        href = anchor.get("href") or ""
+        match = _ICIMS_JOB_HREF.search(href)
+        if not match:
+            continue
+        job_id = match.group(1)
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        title = re.sub(r"^Job Title", "", anchor.get_text(" ", strip=True), flags=re.I).strip()
+        if not title:
+            title = match.group(2).replace("-", " ").strip()
+        found.append((job_id, title, urljoin(base_url, href.split("?")[0])))
+    return found
+
+
+def _icims_detail(job_url):
+    response = requests.get(job_url, headers=HTML_HEADERS, timeout=30)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    detail = {
+        "datePosted": None,
+        "employmentType": "N/A",
+        "description": "N/A",
+        "location": "N/A",
+        "title": None,
+    }
+    for script in soup.find_all("script", {"type": "application/ld+json"}):
+        try:
+            data = json.loads(script.string or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(data, list):
+            data = next((item for item in data if item.get("@type") == "JobPosting"), {})
+        if data.get("@type") != "JobPosting":
+            continue
+        detail["datePosted"] = data.get("datePosted")
+        detail["employmentType"] = data.get("employmentType") or "N/A"
+        detail["description"] = _clean(data.get("description"))
+        detail["title"] = data.get("title")
+        locations = data.get("jobLocation") or []
+        if isinstance(locations, dict):
+            locations = [locations]
+        parts = []
+        for loc in locations:
+            addr = (loc or {}).get("address") or {}
+            parts.extend(
+                part for part in (
+                    addr.get("addressLocality"),
+                    addr.get("addressRegion"),
+                    addr.get("addressCountry"),
+                ) if part
+            )
+        if parts:
+            detail["location"] = ", ".join(dict.fromkeys(parts))
+        break
+    if not detail["datePosted"]:
+        header = soup.select_one(".header")
+        if header:
+            match = _ICIMS_POSTED_RE.search(header.get_text(" ", strip=True))
+            if match:
+                try:
+                    detail["datePosted"] = isoparse(match.group(1)).isoformat()
+                except (TypeError, ValueError):
+                    pass
+    return detail
+
+
+def fetch_icims_jobs(portal_host, roles, days=7, search_path="/jobs/search", max_pages=10):
+    """Jobs from an iCIMS careers portal (``https://<portal_host>...``).
+
+    ``portal_host`` is the hostname only, e.g. ``careers-adspipe.icims.com``.
+    iCIMS keyword search often returns HTTP 405, so this walks the unfiltered
+    listing pages (``pr`` pagination) and filters titles locally. Matching
+    titles get a detail fetch for ``datePosted`` from JSON-LD.
+    """
+    base_url = f"https://{portal_host}"
+    listings = {}
+    headers = {
+        **HTML_HEADERS,
+        "Referer": f"{base_url}/jobs/intro",
+    }
+    try:
+        for page in range(max_pages):
+            response = requests.get(
+                f"{base_url}{search_path}",
+                params={"ss": "1", "in_iframe": "1", "pr": str(page)},
+                headers=headers,
+                timeout=30,
+            )
+            if response.status_code == 405 or "Human Verification" in response.text:
+                raise RuntimeError(
+                    f"iCIMS portal {portal_host} blocked by human verification "
+                    f"(HTTP {response.status_code})"
+                )
+            response.raise_for_status()
+            page_jobs = _icims_parse_list(response.text, base_url)
+            if not page_jobs:
+                break
+            for job_id, title, job_url in page_jobs:
+                listings.setdefault(job_id, {"title": title, "url": job_url})
+            if len(page_jobs) < 5:
+                break
+    except Exception as exc:
+        print(f"Error fetching iCIMS jobs: {exc}")
+        raise
+
+    matchers = [_role_matcher(role) for role in roles]
+    matched = {
+        job_id: info
+        for job_id, info in listings.items()
+        if any(matcher(info["title"]) for matcher in matchers)
+    }
+
+    jobs = []
+    failures = []
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {
+            executor.submit(_icims_detail, info["url"]): (job_id, info)
+            for job_id, info in list(matched.items())[:120]
+        }
+        for future in as_completed(futures):
+            job_id, info = futures[future]
+            try:
+                detail = future.result()
+            except Exception as exc:
+                failures.append(exc)
+                continue
+            posted = _parse_iso(detail.get("datePosted"))
+            jobs.append({
+                "job_title": detail.get("title") or info["title"],
+                "job_id": str(job_id),
+                "location": detail.get("location") or "N/A",
+                "job_url": info["url"],
+                "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+                "employment_type": detail.get("employmentType") or "N/A",
+                "description": detail.get("description") or "N/A",
+                "_posted": posted,
+            })
+    if failures:
+        print(f"Error fetching {len(failures)} iCIMS detail(s) for {portal_host}: {failures[0]}")
     return _by_role(jobs, roles, days)
