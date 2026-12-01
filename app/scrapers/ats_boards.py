@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
-SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite). Each
-fetcher returns the project's common job schema grouped by role.
+SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite, Phenom).
+Each fetcher returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
 """
@@ -1596,3 +1596,87 @@ def fetch_jobvite_jobs(company, roles, days=7):
                 "_posted": detail["_posted"],
             })
     return _by_role(jobs, roles, days)
+
+
+# --- Phenom Career Connect ---------------------------------------------------
+
+def _phenom_search(widgets_url, keyword, page_size, offset):
+    payload = {
+        "lang": "en_us",
+        "deviceType": "desktop",
+        "country": "us",
+        "pageName": "search-results",
+        "ddoKey": "refineSearch",
+        "sortBy": "",
+        "subsearch": "",
+        "from": offset,
+        "jobs": True,
+        "counts": True,
+        "all_fields": ["category", "country", "state", "city", "type", "remote"],
+        "size": page_size,
+        "clearAll": False,
+        "jdsource": "facets",
+        "isSliderEnable": False,
+        "pageId": "page8",
+        "siteType": "external",
+        "keywords": keyword,
+        "global": True,
+        "selected_fields_values_count": 0,
+        "locationData": {},
+        "k": keyword,
+        "sort": "most_recent",
+    }
+    response = requests.post(
+        widgets_url,
+        json=payload,
+        headers={**HEADERS, "Content-Type": "application/json"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    block = response.json().get("refineSearch") or {}
+    data = block.get("data") or {}
+    return data.get("jobs") or [], int(block.get("totalHits") or 0)
+
+
+def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=50, max_pages=4):
+    """Jobs from a Phenom Career Connect site via the public /widgets refineSearch API."""
+    base_url = base_url.rstrip("/")
+    widgets_url = f"{base_url}/widgets"
+    locale_path = "/" + locale_path.strip("/")
+    candidates = {}
+    for role in roles:
+        keyword = _search_phrase(role) or role
+        try:
+            for page in range(max_pages):
+                jobs, total = _phenom_search(
+                    widgets_url, keyword, page_size, page * page_size
+                )
+                for job in jobs:
+                    job_id = str(job.get("jobSeqNo") or job.get("jobId") or "")
+                    if job_id:
+                        candidates.setdefault(job_id, job)
+                if (page + 1) * page_size >= total or not jobs:
+                    break
+        except Exception as exc:
+            print(f"Error fetching {role} jobs: {exc}")
+
+    normalized = []
+    for job_id, job in candidates.items():
+        posted = _parse_iso(job.get("postedDate") or job.get("dateCreated"))
+        location = (
+            job.get("cityStateCountry")
+            or job.get("location")
+            or job.get("cityState")
+            or "N/A"
+        )
+        normalized.append({
+            "job_title": job.get("title") or "N/A",
+            "job_id": job_id,
+            "location": location,
+            "job_url": f"{base_url}{locale_path}/job/{job_id}",
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": job.get("type") or "N/A",
+            "description": _clean(job.get("descriptionTeaser") or "N/A"),
+            "_posted": posted,
+        })
+    return _by_role(normalized, roles, days)
