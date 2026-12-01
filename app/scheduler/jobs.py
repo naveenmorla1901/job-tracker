@@ -425,6 +425,10 @@ COMPANY_NAMES = {
     "nirvana": "Nirvana Insurance",
     "pathrobotics": "Path Robotics",
     "emplifi": "Emplifi",
+    "mentorcliq": "MentorcliQ",
+    "teamdynamix": "TeamDynamix",
+    "upstart": "Upstart",
+    "anduril": "Anduril Industries",
 }
 
 
