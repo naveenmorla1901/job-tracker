@@ -401,6 +401,10 @@ COMPANY_NAMES = {
     "cas": "CAS",
     "corvel": "CorVel",
     "biglots": "Big Lots",
+    "dell": "Dell Technologies",
+    "paradigmhealth": "Paradigm Health",
+    "grange": "Grange Insurance",
+    "ibp": "Installed Building Products",
 }
 
 
