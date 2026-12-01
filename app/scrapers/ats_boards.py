@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
-SuccessFactors, TalentBrew, Workable, iCIMS). Each fetcher returns the
-project's common job schema grouped by role.
+SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro). Each fetcher
+returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
 """
@@ -1409,4 +1409,105 @@ def fetch_icims_jobs(portal_host, roles, days=7, search_path="/jobs/search", max
             })
     if failures:
         print(f"Error fetching {len(failures)} iCIMS detail(s) for {portal_host}: {failures[0]}")
+    return _by_role(jobs, roles, days)
+
+
+# --- UKG / UltiPro job boards -----------------------------------------------
+
+def _ukg_location(locations):
+    parts = []
+    for loc in locations or []:
+        addr = (loc or {}).get("Address") or {}
+        city = addr.get("City")
+        state = ((addr.get("State") or {}).get("Code") or (addr.get("State") or {}).get("Name"))
+        country = ((addr.get("Country") or {}).get("Code") or (addr.get("Country") or {}).get("Name"))
+        label = loc.get("LocalizedName") or loc.get("LocalizedDescription")
+        chunk = ", ".join(p for p in (city, state, country) if p) or label
+        if chunk:
+            parts.append(chunk)
+    return ", ".join(dict.fromkeys(parts)) if parts else "N/A"
+
+
+def fetch_ukg_ultipro_jobs(host, tenant, board, roles, days=7, page_size=50):
+    """Jobs from a UKG/UltiPro public job board.
+
+    ``host`` examples: ``recruiting.ultipro.com``, ``recruiting2.ultipro.com``,
+    ``myhrcenter.rec.pro.ukg.net``. Searches use ``LoadSearchResults`` with a
+    CSRF token from the board homepage.
+    """
+    base = f"https://{host}/{tenant}/JobBoard/{board}"
+    session = requests.Session()
+    session.headers.update(HTML_HEADERS)
+    try:
+        home = session.get(f"{base}/", timeout=30)
+        home.raise_for_status()
+    except Exception as exc:
+        raise RuntimeError(f"UKG board {host}/{tenant}/{board}: {exc}") from exc
+
+    token_match = re.search(
+        r'name="__RequestVerificationToken"[^>]+value="([^"]+)"',
+        home.text,
+    )
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Referer": f"{base}/",
+        "User-Agent": HTML_HEADERS["User-Agent"],
+    }
+    if token_match:
+        headers["RequestVerificationToken"] = token_match.group(1)
+
+    candidates = {}
+    search_failures = []
+    for role in roles:
+        phrase = _search_phrase(role) or role
+        try:
+            response = session.post(
+                f"{base}/JobBoardView/LoadSearchResults",
+                json={
+                    "opportunitySearch": {
+                        "Top": page_size,
+                        "Skip": 0,
+                        "QueryString": phrase,
+                        "OrderBy": [{
+                            "Value": "postedDateDesc",
+                            "PropertyName": "PostedDate",
+                            "Ascending": False,
+                        }],
+                    }
+                },
+                headers=headers,
+                timeout=30,
+            )
+            response.raise_for_status()
+            for opportunity in response.json().get("opportunities") or []:
+                opportunity_id = opportunity.get("Id")
+                if not opportunity_id:
+                    continue
+                candidates.setdefault(opportunity_id, opportunity)
+        except Exception as exc:
+            search_failures.append(exc)
+            print(f"Error fetching {role} jobs: {exc}")
+
+    if not candidates and search_failures:
+        raise RuntimeError(f"UKG board {host}/{tenant}/{board}: {search_failures[0]}")
+
+    jobs = []
+    for opportunity in candidates.values():
+        posted = _parse_iso(opportunity.get("PostedDate"))
+        job_id = str(
+            opportunity.get("RequisitionNumber")
+            or opportunity.get("Id")
+            or ""
+        )
+        jobs.append({
+            "job_title": opportunity.get("Title", "N/A"),
+            "job_id": job_id,
+            "location": _ukg_location(opportunity.get("Locations")),
+            "job_url": f"{base}/OpportunityDetail?opportunityId={opportunity.get('Id')}",
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "Full-time" if opportunity.get("FullTime") else "N/A",
+            "description": _clean(opportunity.get("BriefDescription") or "N/A"),
+            "_posted": posted,
+        })
     return _by_role(jobs, roles, days)

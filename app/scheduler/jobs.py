@@ -398,6 +398,9 @@ COMPANY_NAMES = {
     "worthington": "Worthington Enterprises",
     "worthingtonsteel": "Worthington Steel",
     "icumedical": "ICU Medical",
+    "cas": "CAS",
+    "corvel": "CorVel",
+    "biglots": "Big Lots",
 }
 
 
