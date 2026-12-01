@@ -421,6 +421,7 @@ COMPANY_NAMES = {
     "forgebiologics": "Forge Biologics",
     "honda": "Honda",
     "dhl": "DHL Supply Chain",
+    "battelle": "Battelle",
 }
 
 
