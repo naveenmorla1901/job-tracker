@@ -416,6 +416,8 @@ COMPANY_NAMES = {
     "revolutiongroup": "Revolution Group",
     "wdpartners": "WD Partners",
     "quantumhealth": "Quantum Health",
+    "elevancehealth": "Elevance Health",
+    "beambenefits": "Beam Benefits",
 }
 
 
