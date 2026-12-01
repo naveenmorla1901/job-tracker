@@ -316,6 +316,17 @@ COMPANY_NAMES = {
     "progleasing": "Prog Leasing",
     "rockwellautomation": "Rockwell Automation",
     "thehartford": "The Hartford",
+    # Portals newly marked scrape=TRUE in the Job Portal sheet.
+    "choa": "Children's Healthcare of Atlanta",
+    "resmed": "ResMed",
+    "jabil": "Jabil",
+    "minimed": "MiniMed",
+    "skechers": "Skechers",
+    "dallascityhall": "City of Dallas",
+    "americanfidelity": "American Fidelity",
+    "northeastern": "Northeastern University",
+    "freudenberg": "Freudenberg-NOK",
+    "invesco": "Invesco",
     # Tech/AI boards with live public ATS APIs.
     "affirm": "Affirm",
     "airbnb": "Airbnb",
