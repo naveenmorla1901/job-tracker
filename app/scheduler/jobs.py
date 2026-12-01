@@ -1,7 +1,12 @@
 # app/scheduler/jobs.py
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    BrokenProcessPool,
+    ProcessPoolExecutor,
+    wait,
+)
 from datetime import datetime, timedelta, timezone
 import contextlib
 import importlib
@@ -745,6 +750,19 @@ def _log_cycle_summary(total, started):
     logger.info("=" * 50)
 
 
+def _crash_result(name, exc):
+    """Build the same result dict a dead worker would have returned."""
+    now = datetime.now(timezone.utc)
+    return {
+        "scraper_name": name,
+        "jobs_data": {},
+        "error_lines": [],
+        "crash": f"worker failed: {type(exc).__name__}: {exc}",
+        "start_time": now,
+        "end_time": now,
+    }
+
+
 def run_all_scrapers(days_back=7):
     """Run every scraper, several at once, and record each result as it lands.
 
@@ -757,6 +775,11 @@ def run_all_scrapers(days_back=7):
     every worker shares one budget of WORKDAY_MAX_CONCURRENCY (default 2)
     in-flight Workday requests. Workers are recycled periodically so a slow
     memory leak in one scraper cannot take down the whole pool.
+
+    Futures are kept to at most ``workers`` in flight. Submitting all ~400
+    scrapers up front meant one OOM/killed worker (BrokenProcessPool) marked
+    every still-queued scraper as failed. On pool death we recreate the pool
+    and continue with whatever is left.
     """
     started = datetime.now(timezone.utc)
     reset_global_stats()
@@ -769,34 +792,96 @@ def run_all_scrapers(days_back=7):
     finally:
         db.close()
 
-    names = list(get_all_scrapers())
+    pending = list(get_all_scrapers())
+    total = len(pending)
     workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
-    logger.info(f"Running {len(names)} scrapers with {workers} workers...")
+    workday_limit = max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2")))
+    logger.info(f"Running {total} scrapers with {workers} workers...")
 
     # spawn, not fork: the API process has live threads and DB connections
     context = multiprocessing.get_context("spawn")
-    workday_slots = context.BoundedSemaphore(max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2"))))
-    with ProcessPoolExecutor(
-        max_workers=workers, mp_context=context,
-        max_tasks_per_child=8,
-        initializer=set_workday_slots, initargs=(workday_slots,),
-    ) as pool:
-        futures = {
-            pool.submit(fetch_scraper_output, name, resolve_roles_for_scraper(name), days_back): name
-            for name in names
-        }
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                result = future.result()
-            except Exception as e:  # worker died (e.g. out of memory)
-                now = datetime.now(timezone.utc)
-                result = {"scraper_name": name, "jobs_data": {}, "error_lines": [],
-                          "crash": f"worker failed: {type(e).__name__}: {e}",
-                          "start_time": now, "end_time": now}
-            record_scraper_result(result)
+    pool_restarts = 0
+    max_pool_restarts = 3
 
-    _log_cycle_summary(len(names), started)
+    while pending:
+        workday_slots = context.BoundedSemaphore(workday_limit)
+        in_flight = {}
+        try:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=context,
+                max_tasks_per_child=8,
+                initializer=set_workday_slots,
+                initargs=(workday_slots,),
+            ) as pool:
+                def _submit(name):
+                    return pool.submit(
+                        fetch_scraper_output,
+                        name,
+                        resolve_roles_for_scraper(name),
+                        days_back,
+                    )
+
+                def _requeue_inflight():
+                    for leftover in in_flight.values():
+                        pending.insert(0, leftover)
+                    in_flight.clear()
+
+                while pending and len(in_flight) < workers:
+                    name = pending.pop(0)
+                    try:
+                        in_flight[_submit(name)] = name
+                    except BrokenProcessPool:
+                        pending.insert(0, name)
+                        _requeue_inflight()
+                        raise
+
+                while in_flight:
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        name = in_flight.pop(future)
+                        try:
+                            result = future.result()
+                        except BrokenProcessPool as exc:
+                            record_scraper_result(_crash_result(name, exc))
+                            # Re-queue scrapers that never finished in this pool.
+                            _requeue_inflight()
+                            raise
+                        except Exception as exc:  # worker died (e.g. out of memory)
+                            result = _crash_result(name, exc)
+                        record_scraper_result(result)
+                        if pending:
+                            name = pending.pop(0)
+                            try:
+                                in_flight[_submit(name)] = name
+                            except BrokenProcessPool:
+                                pending.insert(0, name)
+                                _requeue_inflight()
+                                raise
+        except BrokenProcessPool:
+            pool_restarts += 1
+            logger.warning(
+                "Process pool broke; restart %s/%s with %s scrapers left",
+                pool_restarts,
+                max_pool_restarts,
+                len(pending),
+            )
+            if pool_restarts > max_pool_restarts:
+                logger.error(
+                    "Process pool kept dying; marking %s remaining scrapers as failed",
+                    len(pending),
+                )
+                for name in pending:
+                    record_scraper_result(
+                        _crash_result(
+                            name,
+                            BrokenProcessPool("pool restart limit exceeded"),
+                        )
+                    )
+                pending.clear()
+                break
+
+    _log_cycle_summary(total, started)
 
 def check_for_expired_jobs():
     """Check for and mark expired jobs"""
