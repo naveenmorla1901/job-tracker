@@ -40,9 +40,10 @@ jobs:
             nohup ./venv/bin/python -u scripts/run_scraper_cycle.py >> scraper_kick.log 2>&1 &
             echo "started full cycle pid $!"
           else
+            # Run in-process with a hard alarm so spawn bootstrap issues never
+            # wipe history; one hung Workday board must not block the batch.
             cat > /tmp/scraper_kick_runner.py <<'PY'
-          import os, sys, traceback, multiprocessing as mp
-          from datetime import datetime, timezone
+          import os, sys, traceback, signal
           os.chdir("/home/ubuntu/job-tracker")
           sys.path.insert(0, "/home/ubuntu/job-tracker")
           from app.scheduler.jobs import (
@@ -58,47 +59,60 @@ jobs:
               "emplifi", "nirvana",
           ]
 
-          def _run_one(name, roles, days, q):
-              try:
-                  q.put(fetch_scraper_output(name, roles, days))
-              except Exception as exc:
-                  q.put(exc)
+          class _Timeout(Exception):
+              pass
 
-          print("mode=columbus", flush=True)
-          ctx = mp.get_context("spawn")
-          for name in names:
-              print("running", name, flush=True)
-              try:
-                  roles = resolve_roles_for_scraper(name)
-                  q = ctx.Queue()
-                  proc = ctx.Process(target=_run_one, args=(name, roles, 7, q))
-                  proc.start()
-                  proc.join(timeout=180)
-                  if proc.is_alive():
-                      proc.terminate()
-                      proc.join(10)
+          def _alarm(signum, frame):
+              raise _Timeout("timed out after 180s")
+
+          def main():
+              print("mode=columbus", flush=True)
+              signal.signal(signal.SIGALRM, _alarm)
+              for name in names:
+                  print("running", name, flush=True)
+                  try:
+                      signal.alarm(180)
+                      result = fetch_scraper_output(
+                          name, resolve_roles_for_scraper(name), 7
+                      )
+                      signal.alarm(0)
+                      record_scraper_result(result)
+                      jobs = sum(
+                          len(v) for v in (result.get("jobs_data") or {}).values()
+                      )
+                      print(
+                          "done",
+                          name,
+                          "jobs=",
+                          jobs,
+                          "crash=",
+                          result.get("crash"),
+                          flush=True,
+                      )
+                  except _Timeout as exc:
+                      signal.alarm(0)
+                      from datetime import datetime, timezone
+
                       now = datetime.now(timezone.utc)
-                      result = {
-                          "scraper_name": name,
-                          "jobs_data": {},
-                          "error_lines": ["timed out after 180s"],
-                          "crash": "timeout",
-                          "start_time": now,
-                          "end_time": now,
-                      }
+                      record_scraper_result(
+                          {
+                              "scraper_name": name,
+                              "jobs_data": {},
+                              "error_lines": [str(exc)],
+                              "crash": "timeout",
+                              "start_time": now,
+                              "end_time": now,
+                          }
+                      )
                       print("TIMEOUT", name, flush=True)
-                  else:
-                      payload = q.get_nowait() if not q.empty() else None
-                      if isinstance(payload, Exception):
-                          raise payload
-                      result = payload
-                  record_scraper_result(result)
-                  jobs = sum(len(v) for v in (result.get("jobs_data") or {}).values())
-                  print("done", name, "jobs=", jobs, "crash=", result.get("crash"), flush=True)
-              except Exception as exc:
-                  print("FAILED", name, type(exc).__name__, exc, flush=True)
-                  traceback.print_exc()
-          print("columbus batch finished", flush=True)
+                  except Exception as exc:
+                      signal.alarm(0)
+                      print("FAILED", name, type(exc).__name__, exc, flush=True)
+                      traceback.print_exc()
+              print("columbus batch finished", flush=True)
+
+          if __name__ == "__main__":
+              main()
           PY
             : > scraper_kick.log
             nohup ./venv/bin/python -u /tmp/scraper_kick_runner.py >> scraper_kick.log 2>&1 &
