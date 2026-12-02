@@ -26,42 +26,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
 
-DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent.parent / "config" / "profile.yaml"
+from app.job_signals import NON_US, US, classify_location
 
-_US_STATES = {
-    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id",
-    "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",
-    "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
-    "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv",
-    "wi", "wy", "dc",
-}
-_US_STATE_NAMES = {
-    "alabama", "alaska", "arizona", "arkansas", "california", "colorado",
-    "connecticut", "delaware", "florida", "georgia", "hawaii", "idaho",
-    "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine",
-    "maryland", "massachusetts", "michigan", "minnesota", "mississippi",
-    "missouri", "montana", "nebraska", "nevada", "new hampshire", "new jersey",
-    "new mexico", "new york", "north carolina", "north dakota", "ohio",
-    "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina",
-    "south dakota", "tennessee", "texas", "utah", "vermont", "virginia",
-    "washington", "west virginia", "wisconsin", "wyoming",
-}
-_NON_US_COUNTRIES = {
-    "canada", "mexico", "brazil", "argentina", "chile", "colombia", "peru",
-    "united kingdom", "uk", "england", "scotland", "wales", "ireland",
-    "germany", "france", "spain", "portugal", "italy", "netherlands", "belgium",
-    "switzerland", "austria", "sweden", "norway", "denmark", "finland",
-    "poland", "czech republic", "czechia", "hungary", "romania", "greece",
-    "turkey", "israel", "united arab emirates", "uae", "dubai", "saudi arabia",
-    "qatar", "india", "pakistan", "bangladesh", "singapore", "malaysia",
-    "indonesia", "philippines", "vietnam", "thailand", "japan", "south korea",
-    "korea", "china", "hong kong", "taiwan", "australia", "new zealand",
-    "south africa", "nigeria", "kenya", "egypt", "morocco", "russia",
-    "ukraine", "armenia", "georgia country",
-    # Regions used in place of a country name on global boards.
-    "emea", "apac", "latam", "europe", "european union", "asia",
-    "middle east", "africa", "south america",
-}
+DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent.parent / "config" / "profile.yaml"
 
 _EXPERIENCE_PATTERNS = (
     re.compile(
@@ -226,58 +193,31 @@ class JobMatcher:
     # -- location --------------------------------------------------------
     def _location(self, location: str) -> Tuple[int, bool, List[str]]:
         text = (location or "").strip().lower()
-        if not text or text in {"n/a", "unknown"}:
-            return 6, True, []
-
-        non_us = self._is_explicit_non_us(text)
-        us_signal = self._is_us(text)
+        region = classify_location(location)
 
         # "Remote - India" and "Paris, France" must not earn remote/US credit.
         # A posting that lists both a US and a non-US location is treated as US
-        # (for example "San Francisco, CA; Toronto, Canada").
-        if non_us and not us_signal:
+        # (for example "San Francisco, California; Toronto, Canada").
+        if region == NON_US:
             return 0, False, [f"location outside the US: {location}"]
 
-        if any(pref and pref in text for pref in self.preferred_locations):
+        if text and any(pref and pref in text for pref in self.preferred_locations):
             return 15, True, [f"preferred location: {location}"]
 
-        if self.remote_ok and re.search(r"\bremote\b", text):
+        if self.remote_ok and re.search(r"remote", text):
             return 15, True, ["remote role"]
 
-        if us_signal:
+        if region == US:
             return 12, True, [f"US location: {location}"]
 
-        # "3 Locations", "Multiple Locations", etc. cannot be resolved from the
-        # board summary; keep them, but give them a neutral score.
+        # "3 Locations", "Multiple Locations", "N/A" cannot be resolved from
+        # the board summary; keep them, but give them a neutral score.
         return 6, True, []
 
-    def _location_is_us(self, location: str) -> bool:
+    @staticmethod
+    def _location_is_us(location: str) -> bool:
         """US-only view of a location, keeping unresolved locations visible."""
-        text = (location or "").strip().lower()
-        if not text or text in {"n/a", "unknown"}:
-            return True
-        return not self._is_explicit_non_us(text) or self._is_us(text)
-
-    @staticmethod
-    def _is_explicit_non_us(text: str) -> bool:
-        for country in _NON_US_COUNTRIES:
-            if re.search(rf"(?<![a-z]){re.escape(country)}(?![a-z])", text):
-                return True
-        return False
-
-    @staticmethod
-    def _is_us(text: str) -> bool:
-        """True when the text names a US place (not merely "remote")."""
-        if re.search(r"\b(united states|u\.?s\.?a?|usa)\b", text):
-            return True
-        if any(state in text for state in _US_STATE_NAMES):
-            return True
-        # State abbreviations only when they appear as a location suffix,
-        # e.g. "Columbus, OH", "New York, NY; Toronto, Canada".
-        return bool(re.search(r",\s*([a-z]{2})(?=[\s;,]|$)", text)) and any(
-            match.group(1) in _US_STATES
-            for match in re.finditer(r",\s*([a-z]{2})(?=[\s;,]|$)", text)
-        )
+        return classify_location(location) != NON_US
 
     # -- seniority -------------------------------------------------------
     def _required_years(self, description: str) -> Optional[int]:

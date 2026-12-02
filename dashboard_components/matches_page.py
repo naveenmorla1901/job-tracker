@@ -7,6 +7,7 @@ import plotly.express as px
 import streamlit as st
 
 from dashboard_components.custom_jobs_table import display_custom_jobs_table
+from dashboard_components.filters import signal_filter_sidebar, signal_summary
 from dashboard_components.utils import fetch_data, fetch_data_with_params
 
 logger = logging.getLogger("job_tracker.dashboard.matches_page")
@@ -29,7 +30,8 @@ def display_matches_page():
         "Every active posting in the selected window is scored against "
         "`config/profile.yaml` on title, skills, location, and seniority. "
         "Hard requirements (manager/director titles, no-sponsorship language) "
-        "are rejected automatically."
+        "are rejected automatically. Location, visa sponsorship and level are "
+        "read from each posting by keyword."
     )
 
     profile = fetch_data("jobs/profile") or {}
@@ -46,9 +48,8 @@ def display_matches_page():
     min_score = st.sidebar.slider(
         "Minimum match score", 0, 100, default_score, key="match_min_score"
     )
-    us_only = st.sidebar.checkbox(
-        "US / remote only", value=True, key="match_us_only"
-    )
+    signal_params = signal_filter_sidebar("match")
+    st.sidebar.subheader("Role")
 
     selected_categories = st.sidebar.multiselect(
         "Categories", all_categories, default=all_categories, key="match_categories"
@@ -68,9 +69,9 @@ def display_matches_page():
     params = [
         ("days", days),
         ("min_score", min_score),
-        ("us_only", "true" if us_only else "false"),
         ("limit", 1000),
     ]
+    params += signal_params
     params += [("category", category) for category in selected_categories]
     params += [("company", company) for company in selected_companies]
     if search_term:
@@ -90,12 +91,15 @@ def display_matches_page():
     if not jobs:
         st.info(
             "No jobs clear this score. Try a lower minimum, a longer time window, "
-            "or turn off the US/remote filter."
+            "or widen the location / visa filters."
         )
         _render_profile(profile)
         return
 
     df = pd.DataFrame(jobs)
+    summary = signal_summary(df)
+    if summary:
+        st.caption(summary)
 
     chart_left, chart_right = st.columns(2)
     with chart_left:

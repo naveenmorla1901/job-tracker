@@ -69,6 +69,18 @@ EXCLUDE_PATTERNS = [
     r"\brecruit",
     r"talent\s+acquisition",
     r"\bsourcer\b",
+    # Legal / policy roles that mention AI ("Counsel, Tech, AI, and IP").
+    r"\bcounsel\b",
+    r"\battorney\b",
+    r"\bparalegal\b",
+    r"\bpolicy\s+(specialist|analyst|manager|lead)",
+    # Gig data work and facilities jobs that only borrow the words.
+    r"\b(ai|model)\s+(trainer|tutor)",
+    r"\btutor\b",
+    r"\bannotators?\b",
+    r"\bdata\s+label",
+    r"\bdata\s+entry\b",
+    r"\bdata\s+cent(er|re)\s+(technician|operations|facilities|construction)",
 ]
 
 _CATEGORY_RE = {

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
-from typing import List, Optional, Union
+from typing import Annotated, List, Optional, Union
 from collections import Counter
 from datetime import datetime, timedelta
 import logging
@@ -11,11 +11,63 @@ from app.db.models import Job, Role
 from app.db.crud import get_or_create_role
 from app.matching import get_matcher
 from app.role_categories import CATEGORIES, classify_title
+from app.job_signals import (
+    LEVELS,
+    LOCATION_SCOPES,
+    SCOPE_ANY,
+    SCOPE_US_UNCLEAR,
+    SPONSOR_ANY,
+    SPONSORSHIP_FILTERS,
+    job_signals,
+    location_in_scope,
+    sponsorship_in_filter,
+)
 
 # Configure logger
 logger = logging.getLogger("job_tracker.api")
 
 router = APIRouter()
+
+
+class _SignalFilter:
+    """Location / sponsorship / level filters shared by the job endpoints."""
+
+    def __init__(self, location_scope: str, sponsorship: str, level: Optional[List[str]]):
+        if location_scope not in LOCATION_SCOPES:
+            raise HTTPException(422, f"location_scope must be one of {LOCATION_SCOPES}")
+        if sponsorship not in SPONSORSHIP_FILTERS:
+            raise HTTPException(422, f"sponsorship must be one of {SPONSORSHIP_FILTERS}")
+        unknown = set(level or []) - set(LEVELS)
+        if unknown:
+            raise HTTPException(422, f"unknown level(s) {sorted(unknown)}; expected {LEVELS}")
+        self.location_scope = location_scope
+        self.sponsorship = sponsorship
+        self.levels = set(level or [])
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.location_scope != SCOPE_ANY
+            or self.sponsorship != SPONSOR_ANY
+            or bool(self.levels)
+        )
+
+    def accepts(self, signals: dict) -> bool:
+        return (
+            location_in_scope(signals["region"], self.location_scope)
+            and sponsorship_in_filter(signals["sponsorship"], self.sponsorship)
+            and (not self.levels or signals["level"] in self.levels)
+        )
+
+
+_LOCATION_SCOPE_DOC = (
+    "us = only locations naming a US place; us_unclear = also keep "
+    "'3 Locations', 'Remote', 'N/A'; any = no location filter"
+)
+_SPONSORSHIP_DOC = (
+    "any; included = description offers visa sponsorship; hide_ruled_out = "
+    "drop postings that rule sponsorship out"
+)
 
 @router.get("/")
 def get_jobs(
@@ -27,7 +79,10 @@ def get_jobs(
     search: Optional[str] = None,
     days: Optional[int] = Query(None, description="Jobs posted within last N days"),
     limit: int = Query(100, le=1000),
-    offset: int = Query(0, ge=0)
+    offset: int = Query(0, ge=0),
+    location_scope: Annotated[str, Query(description=_LOCATION_SCOPE_DOC)] = SCOPE_ANY,
+    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
+    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
 ):
     """
     Get job listings with enhanced filtering
@@ -35,6 +90,7 @@ def get_jobs(
     # Add debugging logs
     logger.info(f"Request params: role={role}, company={company}, days={days}, location={location}, employment_type={employment_type}")
     
+    signal_filter = _SignalFilter(location_scope, sponsorship, level)
     query = db.query(Job).filter(Job.is_active == True)
     
     # Apply filters
@@ -100,20 +156,31 @@ def get_jobs(
         # Apply the filter using the day start to ensure we get full days
         query = query.filter(Job.date_posted >= day_start)
     
-    # Get total before pagination
-    total = query.count()
-    
-    # Order by date posted (newest first) and apply pagination
-    query = query.order_by(Job.date_posted.desc()).offset(offset).limit(limit)
-    
-    jobs = query.all()
+    query = query.order_by(Job.date_posted.desc())
+    if signal_filter.active:
+        # Tags come from the description, so these filters run in Python over
+        # the whole window; total is then the filtered count.
+        tagged = []
+        for job in query.all():
+            signals = job_signals(job.job_title, job.location, job.description)
+            if signal_filter.accepts(signals):
+                tagged.append((job, signals))
+        total = len(tagged)
+        tagged = tagged[offset:offset + limit]
+    else:
+        total = query.count()
+        tagged = [
+            (job, job_signals(job.job_title, job.location, job.description))
+            for job in query.offset(offset).limit(limit).all()
+        ]
+    jobs = [job for job, _ in tagged]
     
     # Log the number of jobs found
     logger.info(f"Found {len(jobs)} jobs (total: {total})")
     
     # Format jobs for response with more details
     jobs_list = []
-    for job in jobs:
+    for job, signals in tagged:
         try:
             job_dict = {
                 "id": job.id,
@@ -126,6 +193,7 @@ def get_jobs(
                 "employment_type": job.employment_type,
                 "roles": [role.name for role in job.roles],
                 "first_seen": job.first_seen.strftime("%Y-%m-%d %H:%M:%S"),
+                **signals,
             }
             jobs_list.append(job_dict)
         except Exception as e:
@@ -164,13 +232,16 @@ def get_matching_jobs(
     db: Session = Depends(get_db),
     days: int = Query(7, ge=1, le=60),
     min_score: Optional[int] = Query(None, ge=0, le=100),
-    us_only: bool = Query(True),
+    us_only: bool = Query(True, description="Shorthand for location_scope=us_unclear"),
     include_excluded: bool = Query(False),
     company: Optional[List[str]] = Query(None),
     category: Optional[List[str]] = Query(None),
     search: Optional[str] = None,
     limit: int = Query(200, le=1000),
     offset: int = Query(0, ge=0),
+    location_scope: Annotated[Optional[str], Query(description=_LOCATION_SCOPE_DOC)] = None,
+    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
+    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
 ):
     """Active jobs ranked against config/profile.yaml.
 
@@ -179,6 +250,9 @@ def get_matching_jobs(
     """
     matcher = get_matcher()
     threshold = matcher.min_score if min_score is None else min_score
+    if location_scope is None:
+        location_scope = SCOPE_US_UNCLEAR if us_only else SCOPE_ANY
+    signal_filter = _SignalFilter(location_scope, sponsorship, level)
 
     query = db.query(
         Job.id,
@@ -227,7 +301,8 @@ def get_matching_jobs(
         elif not matcher.is_match(result, threshold):
             continue
 
-        if us_only and not result.is_us:
+        signals = job_signals(row.job_title, row.location, row.description)
+        if not signal_filter.accepts(signals):
             continue
 
         for skill in result.matched_skills:
@@ -255,6 +330,7 @@ def get_matching_jobs(
             "exclusion_reason": result.exclusion_reason,
             "is_us": result.is_us,
             "required_years": result.required_years,
+            **signals,
         })
 
     # Highest score first, newest first inside the same score.
@@ -308,6 +384,9 @@ def get_ai_ds_jobs(
     category: Optional[List[str]] = Query(None, description="Subset of /ai-ds/categories"),
     company: Optional[List[str]] = Query(None),
     search: Optional[str] = None,
+    location_scope: Annotated[str, Query(description=_LOCATION_SCOPE_DOC)] = SCOPE_ANY,
+    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
+    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
 ):
     """Active AI / data jobs, classified by title on the server.
 
@@ -316,10 +395,12 @@ def get_ai_ds_jobs(
     the total is exact with no 1000-row truncation.
     """
     wanted = set(category or CATEGORIES)
+    signal_filter = _SignalFilter(location_scope, sponsorship, level)
 
     query = db.query(
         Job.id, Job.job_id, Job.job_title, Job.company, Job.location,
         Job.job_url, Job.date_posted, Job.employment_type, Job.first_seen,
+        Job.description,
     ).filter(Job.is_active == True, Job.date_posted >= _day_start_cutoff(days))
 
     if company:
@@ -334,6 +415,9 @@ def get_ai_ds_jobs(
         categories = [c for c in classify_title(row.job_title) if c in wanted]
         if not categories:
             continue
+        signals = job_signals(row.job_title, row.location, row.description)
+        if not signal_filter.accepts(signals):
+            continue
         for c in categories:
             category_counts[c] += 1
         jobs_list.append({
@@ -347,6 +431,7 @@ def get_ai_ds_jobs(
             "employment_type": row.employment_type,
             "categories": categories,
             "first_seen": row.first_seen.strftime("%Y-%m-%d %H:%M:%S") if row.first_seen else None,
+            **signals,
         })
 
     return {"jobs": jobs_list, "total": len(jobs_list), "category_counts": category_counts}
@@ -354,8 +439,13 @@ def get_ai_ds_jobs(
 
 @router.get("/ai-ds/categories")
 def get_ai_ds_categories():
-    """Category names accepted by /ai-ds."""
-    return {"categories": CATEGORIES}
+    """Category names accepted by /ai-ds, plus the shared filter values."""
+    return {
+        "categories": CATEGORIES,
+        "levels": LEVELS,
+        "location_scopes": list(LOCATION_SCOPES),
+        "sponsorship_filters": list(SPONSORSHIP_FILTERS),
+    }
 
 
 @router.get("/roles")

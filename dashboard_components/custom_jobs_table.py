@@ -114,6 +114,20 @@ def display_custom_jobs_table(df_jobs):
     else:
         df_jobs = df_jobs.sort_values(by="date_posted", ascending=False)
 
+    # --- Columns ---------------------------------------------------------------
+    show_visa = "sponsorship" in df_jobs.columns
+    # (header, width %, extra css) in display order
+    columns = [("Job Title", 22 if show_match else 25, ""),
+               ("Company", 13 if show_match else 16, ""),
+               ("Location", 13 if show_match else 16, "")]
+    if show_visa:
+        columns.append(("Visa", 8, "text-align: center;"))
+    if show_match:
+        columns += [("Match", 6, "text-align: center;"), ("Matched Skills", 12, "")]
+    columns += [("Posted Date", 10 if show_match else 14, "font-weight: bold;"),
+                ("Job Type", 7 if show_match else 10, ""),
+                ("Apply", 9, "text-align: center;")]
+
     # --- Build HTML table rows ----------------------------------------------
     rows_html = ""
     for _, row in df_jobs.iterrows():
@@ -122,19 +136,46 @@ def display_custom_jobs_table(df_jobs):
         job_url = html_lib.escape(row["job_url"].strip() if isinstance(row.get("job_url"), str) else "#")
         title = html_lib.escape(str(row["job_title"]))
         company = html_lib.escape(str(row["company"]))
-        location = html_lib.escape(str(row["location"]))
+        location_text = str(row["location"])
+        location = html_lib.escape(location_text)
+        region = row.get("region")
+        if region == "unclear":
+            location += " <span class='tag tag-unclear'>unclear</span>"
+        elif region == "non_us":
+            location += " <span class='tag tag-nonus'>outside US</span>"
         job_type = html_lib.escape(str(row.get("employment_type", "N/A")))
         already_applied = job_id in applied_ids
 
-        match_cell = ""
-        skills_cell = ""
+        cells = [
+            f"<td title='{title}'>{title}</td>",
+            f"<td>{company}</td>",
+            f"<td title='{html_lib.escape(location_text)}'>{location}</td>",
+        ]
+
+        if show_visa:
+            status = row.get("sponsorship")
+            evidence = row.get("sponsorship_evidence")
+            if status == "included":
+                badge, label = "visa-yes", "Included"
+                tip = evidence or "Description offers visa sponsorship"
+            elif status == "not_included":
+                badge, label = "visa-no", "Not included"
+                tip = evidence or "Description rules out sponsorship"
+            else:
+                badge, label = "visa-none", "Not included"
+                tip = "Sponsorship is not mentioned in the description"
+            cells.append(
+                f"<td style='text-align:center' title='{html_lib.escape(str(tip))}'>"
+                f"<span class='tag {badge}'>{label}</span></td>"
+            )
+
         if show_match:
             try:
                 score = int(row.get("match_score") or 0)
             except (TypeError, ValueError):
                 score = 0
             score_class = "score-high" if score >= 80 else "score-mid" if score >= 65 else "score-low"
-            match_cell = (
+            cells.append(
                 f"<td style='text-align:center'>"
                 f"<span class='score {score_class}'>{score}</span></td>"
             )
@@ -143,7 +184,7 @@ def display_custom_jobs_table(df_jobs):
                 skills = [part.strip() for part in skills.split(",") if part.strip()]
             skills_text = ", ".join(str(skill) for skill in skills[:4]) or "—"
             skills_full = ", ".join(str(skill) for skill in skills)
-            skills_cell = (
+            cells.append(
                 f"<td title='{html_lib.escape(skills_full)}'>"
                 f"{html_lib.escape(skills_text)}</td>"
             )
@@ -166,63 +207,21 @@ def display_custom_jobs_table(df_jobs):
                 f"class='apply-btn apply-btn-new'>Apply Now</a>"
             )
 
-        if show_match:
-            rows_html += (
-                f"<tr>"
-                f"<td>{title}</td>"
-                f"<td>{company}</td>"
-                f"<td>{location}</td>"
-                f"{match_cell}"
-                f"{skills_cell}"
-                f"<td>{date_posted}</td>"
-                f"<td>{job_type}</td>"
-                f"<td style='text-align:center'>{btn}</td>"
-                f"</tr>\n"
-            )
-        else:
-            rows_html += (
-                f"<tr>"
-                f"<td>{title}</td>"
-                f"<td>{company}</td>"
-                f"<td>{location}</td>"
-                f"<td>{date_posted}</td>"
-                f"<td>{job_type}</td>"
-                f"<td style='text-align:center'>{btn}</td>"
-                f"</tr>\n"
-            )
+        cells += [
+            f"<td>{date_posted}</td>",
+            f"<td>{job_type}</td>",
+            f"<td style='text-align:center'>{btn}</td>",
+        ]
+        rows_html += "<tr>" + "".join(cells) + "</tr>\n"
 
     num_rows = len(df_jobs)
     table_height = min(60 + num_rows * 42, 2000)
 
-    if show_match:
-        column_css = """
-        th:nth-child(1), td:nth-child(1) { width: 23%; }
-        th:nth-child(2), td:nth-child(2) { width: 14%; }
-        th:nth-child(3), td:nth-child(3) { width: 13%; }
-        th:nth-child(4), td:nth-child(4) { width: 7%; text-align: center; }
-        th:nth-child(5), td:nth-child(5) { width: 14%; }
-        th:nth-child(6), td:nth-child(6) { width: 11%; font-weight: bold; }
-        th:nth-child(7), td:nth-child(7) { width: 9%; }
-        th:nth-child(8), td:nth-child(8) { width: 9%; text-align: center; }
-        """
-        header_html = (
-            "<th>Job Title</th><th>Company</th><th>Location</th>"
-            "<th>Match</th><th>Matched Skills</th><th>Posted Date</th>"
-            "<th>Job Type</th><th>Apply</th>"
-        )
-    else:
-        column_css = """
-        th:nth-child(1), td:nth-child(1) { width: 25%; }
-        th:nth-child(2), td:nth-child(2) { width: 18%; }
-        th:nth-child(3), td:nth-child(3) { width: 17%; }
-        th:nth-child(4), td:nth-child(4) { width: 20%; font-weight: bold; }
-        th:nth-child(5), td:nth-child(5) { width: 12%; }
-        th:nth-child(6), td:nth-child(6) { width: 8%; text-align: center; }
-        """
-        header_html = (
-            "<th>Job Title</th><th>Company</th><th>Location</th>"
-            "<th>Posted Date</th><th>Job Type</th><th>Apply</th>"
-        )
+    column_css = "\n".join(
+        f"th:nth-child({i}), td:nth-child({i}) {{ width: {width}%; {extra} }}"
+        for i, (_, width, extra) in enumerate(columns, start=1)
+    )
+    header_html = "".join(f"<th>{name}</th>" for name, _, _ in columns)
 
     full_html = f"""
     <!DOCTYPE html>
@@ -248,6 +247,16 @@ def display_custom_jobs_table(df_jobs):
         .score-high {{ background-color: #1b5e20; color: #b9f6ca; }}
         .score-mid {{ background-color: #0d47a1; color: #bbdefb; }}
         .score-low {{ background-color: #37474f; color: #cfd8dc; }}
+
+        .tag {{
+            display: inline-block; padding: 1px 6px; border-radius: 8px;
+            font-size: 0.7rem; font-weight: bold; vertical-align: middle;
+        }}
+        .tag-unclear {{ background-color: #4e342e; color: #ffcc80; }}
+        .tag-nonus {{ background-color: #4a148c; color: #e1bee7; }}
+        .visa-yes {{ background-color: #1b5e20; color: #b9f6ca; }}
+        .visa-no {{ background-color: #b71c1c; color: #ffcdd2; }}
+        .visa-none {{ background-color: #37474f; color: #cfd8dc; }}
 
         .apply-btn {{
             display: inline-block; padding: 4px 10px;

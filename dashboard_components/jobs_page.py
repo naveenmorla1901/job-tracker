@@ -17,6 +17,7 @@ from dashboard_components.utils import (
 )
 from app.dashboard.auth import is_authenticated
 from dashboard_components.custom_jobs_table import display_custom_jobs_table
+from dashboard_components.filters import signal_filter_sidebar
 
 # Configure logging
 logger = logging.getLogger('job_tracker.dashboard.jobs_page')
@@ -116,7 +117,10 @@ def display_jobs_page():
     st.markdown(f"Showing jobs for: **{time_periods_str}**")
     st.markdown(f"Date range: **{start_date.strftime('%Y-%m-%d')}** to **{today.strftime('%Y-%m-%d')}**")
 
+    signal_params = signal_filter_sidebar("jobs")
+
     # Search box
+    st.sidebar.subheader("Search")
     search_term = st.sidebar.text_input("Search by Keyword")
 
     # Company filter (multi-select based on available data)
@@ -141,9 +145,10 @@ def display_jobs_page():
         request_params.append(("search", search_term))
 
     request_params.append(("limit", 1000))
+    request_params += signal_params
 
     # Fetch job listings with custom params
-    jobs_data = fetch_data_with_params("jobs", request_params) or {"jobs": [], "total": 0}
+    jobs_data = fetch_data_with_params("jobs", request_params, timeout=60) or {"jobs": [], "total": 0}
 
     # Add analytics tracking for search
     if search_term:

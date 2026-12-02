@@ -17,6 +17,7 @@ import streamlit as st
 
 from dashboard_components.utils import dashboard_today, fetch_data, fetch_data_with_params
 from dashboard_components.custom_jobs_table import display_custom_jobs_table
+from dashboard_components.filters import signal_filter_sidebar, signal_summary
 
 logger = logging.getLogger('job_tracker.dashboard.ai_jobs_page')
 
@@ -48,7 +49,8 @@ def display_ai_jobs_page():
     st.title("AI & Data Science Jobs")
     st.caption(
         "Jobs are matched on their **title** (e.g. contains *machine learning*, *data scientist*, "
-        "*data engineer*), so loose search results from company job boards are left out."
+        "*data engineer*), so loose search results from company job boards are left out. "
+        "Location, visa sponsorship and level are read from each posting by keyword."
     )
 
     # -- Sidebar filters -------------------------------------------------
@@ -65,6 +67,9 @@ def display_ai_jobs_page():
         st.info("Select at least one category in the sidebar.")
         return
 
+    signal_params = signal_filter_sidebar("ai")
+
+    st.sidebar.subheader("Search")
     search_term = st.sidebar.text_input("Search title or description", key="ai_search")
     companies = sorted((fetch_data("jobs/companies") or {}).get("companies", []))
     selected_companies = st.sidebar.multiselect("Companies", companies, default=[], key="ai_companies")
@@ -76,8 +81,9 @@ def display_ai_jobs_page():
     params += [("company", c) for c in selected_companies]
     if search_term:
         params.append(("search", search_term))
+    params += signal_params
 
-    data = fetch_data_with_params("jobs/ai-ds", params) or {}
+    data = fetch_data_with_params("jobs/ai-ds", params, timeout=60) or {}
     jobs = data.get("jobs", [])
     if not jobs:
         st.subheader("0 jobs")
@@ -90,6 +96,9 @@ def display_ai_jobs_page():
 
         # Counts are taken after every filter, so they match the table below
         st.subheader(f"{len(df)} jobs · {time_label.lower()}")
+        summary = signal_summary(df)
+        if summary:
+            st.caption(summary)
         if df.empty:
             st.info("No jobs in this exact date window.")
             return
