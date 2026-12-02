@@ -135,8 +135,17 @@ sudo systemctl start job-tracker-api
 sudo systemctl start job-tracker-dashboard
 
 # Sleep to ensure services are up before continuing
-sleep 5
+sleep 8
 systemctl --no-pager --lines=0 status job-tracker-api job-tracker-dashboard || true
+if curl -sf -o /dev/null http://localhost:8001/api/health; then
+  echo "API health check passed"
+else
+  echo "API health check FAILED — recent api.log / journal:" >&2
+  tail -n 120 api.log || true
+  journalctl -u job-tracker-api -n 80 --no-pager || true
+  ./venv/bin/python -c 'import main; print("import_ok")' 2>&1 | tail -80 || true
+  exit 1
+fi
 
 echo "Cleaning up old logs..."
 python -c "from log_manager import cleanup_old_logs; cleanup_old_logs(days=2)"

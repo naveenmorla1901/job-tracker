@@ -1,0 +1,54 @@
+name: Diagnose and repair API
+
+on:
+  workflow_dispatch:
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOYMENT_PRIVATE_KEY }}
+
+      - name: Diagnose API crash
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -t ed25519 170.9.227.112 >> ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 <<'EOF'
+          set +e
+          cd /home/ubuntu/job-tracker
+          echo "=== python ==="
+          ./venv/bin/python -V
+          echo "=== service ==="
+          systemctl is-active job-tracker-api || true
+          systemctl --no-pager -l status job-tracker-api || true
+          echo "=== import ==="
+          ./venv/bin/python -c 'import main; print("import_ok")' 2>&1 | tail -120
+          echo "=== api.log tail ==="
+          tail -n 150 api.log || true
+          echo "=== journal ==="
+          journalctl -u job-tracker-api -n 100 --no-pager || true
+          echo "=== key package versions ==="
+          ./venv/bin/python - <<'PY'
+          import importlib
+          for m in ["fastapi", "starlette", "pydantic", "uvicorn", "apscheduler", "sqlalchemy", "numpy", "pandas"]:
+              try:
+                  mod = importlib.import_module(m)
+                  print(m, getattr(mod, "__version__", "?"))
+              except Exception as e:
+                  print(m, "FAIL", type(e).__name__, e)
+          PY
+          EOF
+
+      - name: Restart API and recheck
+        run: |
+          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 <<'EOF'
+          set +e
+          cd /home/ubuntu/job-tracker
+          sudo systemctl restart job-tracker-api
+          sleep 8
+          systemctl is-active job-tracker-api || true
+          curl -sf -m 5 http://localhost:8001/api/health && echo HEALTH_OK || echo HEALTH_FAIL
+          tail -n 80 api.log || true
+          EOF
