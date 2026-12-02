@@ -872,17 +872,12 @@ def run_all_scrapers(days_back=7):
                 len(pending),
             )
             if pool_restarts > max_pool_restarts:
+                # Leave the backlog alone so a dead pool does not overwrite
+                # earlier good runs with fake "pool restart limit" failures.
                 logger.error(
-                    "Process pool kept dying; marking %s remaining scrapers as failed",
+                    "Process pool kept dying; leaving %s scrapers for the next cycle",
                     len(pending),
                 )
-                for name in pending:
-                    record_scraper_result(
-                        _crash_result(
-                            name,
-                            BrokenProcessPool("pool restart limit exceeded"),
-                        )
-                    )
                 pending.clear()
                 break
 
