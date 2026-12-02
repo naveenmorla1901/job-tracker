@@ -154,14 +154,10 @@ async def startup_event():
     # Then start the scheduler
     logger.info("Initializing job scraper scheduler...")
     from app.scheduler.jobs import setup_scheduler
-    from free_port import is_port_in_use, free_port
 
-    # Make sure the port is free before starting the API
-    port = 8001  # The port we want to use
-    if is_port_in_use(port):
-        logger.warning(f"Port {port} is already in use, attempting to free it...")
-        if not free_port(port):
-            logger.error(f"Could not free port {port}, API may not start properly")
+    # Do not call free_port(8001) here. Uvicorn has already bound the port by
+    # the time this startup hook runs, so "freeing" it kills this process and
+    # leaves systemd in a crash loop (especially after psutil can see our PID).
 
     # Setup the scheduler
     app.state.scheduler = setup_scheduler()

@@ -48,7 +48,14 @@ sudo systemctl start job-tracker-api job-tracker-dashboard
 echo "Step 6: Verifying services..."
 sleep 5
 systemctl --no-pager --lines=5 status job-tracker-api job-tracker-dashboard || true
-curl -sf -o /dev/null http://localhost:8001/api/health && echo "API responding" || echo "API not responding"
+if curl -sf -o /dev/null http://localhost:8001/api/health; then
+  echo "API responding"
+else
+  echo "API not responding — recent journal:"
+  journalctl -u job-tracker-api -n 80 --no-pager || true
+  echo "Import check:"
+  ./venv/bin/python -c "import main; print('import_ok')" 2>&1 | tail -60 || true
+fi
 curl -sf -o /dev/null http://localhost:8501 && echo "Dashboard responding" || echo "Dashboard not responding"
 
 echo "Fix completed. Logs: ~/job-tracker/api.log, ~/job-tracker/dashboard.log"

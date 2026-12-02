@@ -807,13 +807,16 @@ def run_all_scrapers(days_back=7):
         workday_slots = context.BoundedSemaphore(workday_limit)
         in_flight = {}
         try:
-            with ProcessPoolExecutor(
+            # max_tasks_per_child needs Python 3.11+; the OCI host is still 3.8.
+            pool_kwargs = dict(
                 max_workers=workers,
                 mp_context=context,
-                max_tasks_per_child=8,
                 initializer=set_workday_slots,
                 initargs=(workday_slots,),
-            ) as pool:
+            )
+            if sys.version_info >= (3, 11):
+                pool_kwargs["max_tasks_per_child"] = 8
+            with ProcessPoolExecutor(**pool_kwargs) as pool:
                 def _submit(name):
                     return pool.submit(
                         fetch_scraper_output,

@@ -46,9 +46,14 @@ echo "Installing system dependencies..."
 sudo apt-get update
 sudo apt-get install -y libxml2-dev libxslt1-dev zlib1g-dev
 
-# Load environment variables
+# Load .env line-by-line so values with $, spaces, or quotes survive (unlike xargs)
 if [ -f .env ]; then
-  export $(cat .env | grep -v '^#' | xargs)
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|\#*) continue ;;
+    esac
+    export "$line"
+  done < .env
 fi
 
 # Activate virtual environment or create if it doesn't exist
