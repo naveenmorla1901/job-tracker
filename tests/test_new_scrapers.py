@@ -525,6 +525,53 @@ def test_greenhouse_fetcher_fetches_descriptions_only_for_matches(monkeypatch):
     ]
 
 
+def test_greenhouse_program_filter_keeps_only_the_merged_company(monkeypatch):
+    """xAI now hires under SpaceXSI on SpaceX's board; Starlink jobs must not leak."""
+    published = datetime.now(timezone.utc).isoformat()
+    list_payload = {
+        "jobs": [
+            {
+                "id": 11,
+                "title": "Data Scientist",
+                "location": {"name": "Palo Alto, CA"},
+                "absolute_url": "https://boards.greenhouse.io/spacex/jobs/11",
+                "first_published": published,
+                "metadata": [
+                    {"name": "Program", "value": ["SpaceXSI"], "value_type": "multi_select"}
+                ],
+            },
+            {
+                "id": 12,
+                "title": "Data Scientist",
+                "location": {"name": "Redmond, WA"},
+                "absolute_url": "https://boards.greenhouse.io/spacex/jobs/12",
+                "first_published": published,
+                "metadata": [
+                    {"name": "Program", "value": ["Starlink"], "value_type": "multi_select"}
+                ],
+            },
+        ]
+    }
+    requested = []
+
+    def fake_get(url, *args, **kwargs):
+        requested.append(url)
+        if url.endswith("/jobs/11"):
+            return _FakeResponse({"content": "<p>Python SQL LLM</p>"})
+        return _FakeResponse(list_payload)
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    from app.scrapers import x as x_scraper
+
+    result = x_scraper.get_x_jobs(["Data Scientist"], days=7)
+
+    assert requested[0] == "https://boards-api.greenhouse.io/v1/boards/spacex/jobs"
+    jobs = result["Data Scientist"]
+    assert [job["job_id"] for job in jobs] == ["11"]
+    assert jobs[0]["description"] == "Python SQL LLM"
+
+
 def test_workday_board_fetcher_skips_old_and_fetches_details(monkeypatch):
     recent = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     postings = [

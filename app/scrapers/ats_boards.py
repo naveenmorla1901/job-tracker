@@ -173,13 +173,31 @@ def _greenhouse_detail(board, job_id):
     return response.json()
 
 
-def fetch_greenhouse_jobs(board, roles, days=7):
+def _greenhouse_programs(job):
+    """Values of a Greenhouse job's multi-select "Program" metadata.
+
+    One board can list several hiring programs (SpaceX's board carries
+    Starlink, Starship, SpaceXSI, ...), so callers that only want one program
+    filter on this instead of splitting companies by board.
+    """
+    values = []
+    for item in job.get("metadata") or []:
+        if item.get("name") == "Program":
+            value = item.get("value")
+            values.extend(value if isinstance(value, list) else [value])
+    return values
+
+
+def fetch_greenhouse_jobs(board, roles, days=7, program=None):
     """Jobs from https://job-boards.greenhouse.io/<board> grouped by role.
 
     The list endpoint is fetched without ``content=true``: large boards such as
     SpaceX return tens of megabytes of descriptions that are never read for
     titles outside the profile. Descriptions are fetched per job only for
     recent postings whose titles match a searched role.
+
+    ``program`` keeps only postings whose "Program" metadata contains that
+    value, for boards that host more than one employer program.
     """
     response = requests.get(
         f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs",
@@ -188,6 +206,8 @@ def fetch_greenhouse_jobs(board, roles, days=7):
     response.raise_for_status()
     jobs = []
     for job in response.json().get("jobs", []):
+        if program and program not in _greenhouse_programs(job):
+            continue
         posted = _parse_iso(job.get("first_published") or job.get("updated_at"))
         jobs.append({
             "job_title": job.get("title", "N/A"),
