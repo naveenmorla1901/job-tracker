@@ -10,9 +10,10 @@ import logging
 import traceback
 
 from dashboard_components.utils import (
+    dashboard_today,
     fetch_data,
     fetch_data_with_params,
-    get_api_url
+    get_api_url,
 )
 from app.dashboard.auth import is_authenticated
 from dashboard_components.custom_jobs_table import display_custom_jobs_table
@@ -99,12 +100,13 @@ def display_jobs_page():
             else:
                 max_days = max(max_days, option["days"])
 
-    # Store the selected days for API request
-    selected_days = max_days
+    # Store the selected days for API request. Fetch one extra day so a UTC
+    # host still receives Eastern "today" rows when the UTC date has rolled.
+    selected_days = max_days + 1
 
     # Update date range information with selected time periods
-    today = datetime.now().date()
-    start_date = today - timedelta(days=selected_days)
+    today = dashboard_today()
+    start_date = today - timedelta(days=max_days)
 
     # Create a more descriptive message about the selected time periods
     selected_time_labels = [option['label'] for option in time_options if option['key'] in selected_time_keys]
@@ -143,13 +145,12 @@ def display_jobs_page():
     # Fetch job listings with custom params
     jobs_data = fetch_data_with_params("jobs", request_params) or {"jobs": [], "total": 0}
 
-    # Show total job count with improved styling
-    total_jobs = jobs_data.get("total", 0)
-    st.markdown(f"<h4 class='job-listing-header' style='margin-bottom:0; padding-bottom:0;'>Found {total_jobs} jobs matching your criteria</h4>", unsafe_allow_html=True)
-
     # Add analytics tracking for search
     if search_term:
-        st.markdown(f"<script>trackSearch('{search_term}', {total_jobs});</script>", unsafe_allow_html=True)
+        st.markdown(
+            f"<script>trackSearch('{search_term}', {jobs_data.get('total', 0)});</script>",
+            unsafe_allow_html=True,
+        )
 
     # Process data for visualization and display
     if jobs_data.get("jobs"):
@@ -211,111 +212,131 @@ def display_jobs_page():
                         # Apply the combined filter
                         df_jobs = df_jobs[combined_mask]
 
-            # Create visualizations
-            if "date_posted" in df_jobs.columns:
-                # Convert to datetime
-                df_jobs["date_posted"] = pd.to_datetime(df_jobs["date_posted"])
+            st.markdown(
+                f"<h4 class='job-listing-header' style='margin-bottom:0; padding-bottom:0;'>"
+                f"Found {len(df_jobs)} jobs matching your criteria</h4>",
+                unsafe_allow_html=True,
+            )
 
-                # Setup the visualization layout
-                viz_col1, viz_col2 = st.columns(2)
+            if df_jobs.empty:
+                st.info("No job listings match your criteria for this time period.")
+            else:
+                # Create visualizations
+                if "date_posted" in df_jobs.columns:
+                    # Convert to datetime
+                    df_jobs["date_posted"] = pd.to_datetime(df_jobs["date_posted"])
 
-                with viz_col1:
-                    # 1. Date by roles visualization
-                    if "roles" in df_jobs.columns:
-                        # Explode roles to handle multiple roles per job
-                        roles_df = df_jobs.explode("roles")
+                    # Setup the visualization layout
+                    viz_col1, viz_col2 = st.columns(2)
 
-                        # Count by date and role
-                        roles_df["count"] = 1
-                        roles_viz_df = roles_df.groupby([
-                            pd.Grouper(key="date_posted", freq="D"),
-                            "roles"
-                        ])["count"].sum().reset_index()
+                    with viz_col1:
+                        # 1. Date by roles visualization
+                        if "roles" in df_jobs.columns:
+                            # Explode roles to handle multiple roles per job
+                            roles_df = df_jobs.explode("roles").dropna(subset=["roles"])
 
-                        # Only keep the top 7 roles for clarity
-                        top_roles = roles_df["roles"].value_counts().nlargest(7).index.tolist()
-                        roles_viz_df = roles_viz_df[roles_viz_df["roles"].isin(top_roles)]
+                            if roles_df.empty:
+                                st.info("Role data not available for visualization")
+                            else:
+                                # Count by date and role
+                                roles_df["count"] = 1
+                                roles_viz_df = roles_df.groupby([
+                                    pd.Grouper(key="date_posted", freq="D"),
+                                    "roles"
+                                ])["count"].sum().reset_index()
 
-                        # Create bar chart
-                        fig1 = px.bar(
-                            roles_viz_df,
-                            x="date_posted",
-                            y="count",
-                            color="roles",
-                            title=f"Jobs by Role (Top {len(top_roles)})",
-                            labels={
-                                "date_posted": "Date Posted",
-                                "count": "Number of Jobs",
-                                "roles": "Job Role"
-                            }
-                        )
+                                # Only keep the top 7 roles for clarity
+                                top_roles = roles_df["roles"].value_counts().nlargest(7).index.tolist()
+                                roles_viz_df = roles_viz_df[roles_viz_df["roles"].isin(top_roles)]
 
-                        # Add date range
-                        min_date = df_jobs["date_posted"].min()
-                        max_date = df_jobs["date_posted"].max()
+                                # Create bar chart
+                                fig1 = px.bar(
+                                    roles_viz_df,
+                                    x="date_posted",
+                                    y="count",
+                                    color="roles",
+                                    title=f"Jobs by Role (Top {len(top_roles)})",
+                                    labels={
+                                        "date_posted": "Date Posted",
+                                        "count": "Number of Jobs",
+                                        "roles": "Job Role"
+                                    }
+                                )
 
-                        # Optimize layout
-                        fig1.update_layout(
-                            height=350,
-                            margin=dict(l=20, r=20, t=40, b=20),
-                            xaxis_title="Date Posted",
-                            yaxis_title="Number of Jobs",
-                            legend_title="Job Role",
-                            xaxis=dict(
-                                range=[min_date - pd.Timedelta(hours=12), max_date + pd.Timedelta(hours=12)],
-                                tickformat="%Y-%m-%d"
-                            )
-                        )
+                                # Add date range
+                                min_date = df_jobs["date_posted"].min()
+                                max_date = df_jobs["date_posted"].max()
 
-                        # Display chart
-                        st.plotly_chart(fig1, use_container_width=True)
-                    else:
-                        st.info("Role data not available for visualization")
+                                # Optimize layout
+                                fig1.update_layout(
+                                    height=350,
+                                    margin=dict(l=20, r=20, t=40, b=20),
+                                    xaxis_title="Date Posted",
+                                    yaxis_title="Number of Jobs",
+                                    legend_title="Job Role",
+                                    xaxis=dict(
+                                        range=[min_date - pd.Timedelta(hours=12), max_date + pd.Timedelta(hours=12)],
+                                        tickformat="%Y-%m-%d"
+                                    )
+                                )
 
-                with viz_col2:
-                    # 2. Jobs per company heatmap visualization
-                    if "company" in df_jobs.columns:
-                        # Count jobs by company
-                        company_counts = df_jobs["company"].value_counts().reset_index()
-                        company_counts.columns = ["company", "count"]
+                                # Display chart
+                                st.plotly_chart(fig1, use_container_width=True)
+                        else:
+                            st.info("Role data not available for visualization")
 
-                        # Get top companies for better visualization
-                        top_companies = company_counts.nlargest(15, "count")
+                    with viz_col2:
+                        # 2. Jobs per company heatmap visualization
+                        if "company" in df_jobs.columns:
+                            # Count jobs by company
+                            company_counts = df_jobs["company"].value_counts().reset_index()
+                            company_counts.columns = ["company", "count"]
 
-                        # Create heatmap-style visualization
-                        fig2 = px.treemap(
-                            top_companies,
-                            path=["company"],
-                            values="count",
-                            color="count",
-                            color_continuous_scale="blues",
-                            title="Jobs per Company (Top 15)",
-                        )
+                            # Get top companies for better visualization
+                            top_companies = company_counts.nlargest(15, "count")
 
-                        # Update layout for better appearance
-                        fig2.update_layout(
-                            height=350,
-                            margin=dict(l=20, r=20, t=40, b=20),
-                        )
+                            if top_companies.empty:
+                                st.info("Company data not available for visualization")
+                            else:
+                                # Create heatmap-style visualization
+                                fig2 = px.treemap(
+                                    top_companies,
+                                    path=["company"],
+                                    values="count",
+                                    color="count",
+                                    color_continuous_scale="blues",
+                                    title="Jobs per Company (Top 15)",
+                                )
 
-                        # Update treemap text for better readability
-                        fig2.update_traces(
-                            textinfo="label+value",
-                            hovertemplate="<b>%{label}</b><br>Jobs: %{value}<extra></extra>"
-                        )
+                                # Update layout for better appearance
+                                fig2.update_layout(
+                                    height=350,
+                                    margin=dict(l=20, r=20, t=40, b=20),
+                                )
 
-                        # Display chart
-                        st.plotly_chart(fig2, use_container_width=True)
-                    else:
-                        st.info("Company data not available for visualization")
+                                # Update treemap text for better readability
+                                fig2.update_traces(
+                                    textinfo="label+value",
+                                    hovertemplate="<b>%{label}</b><br>Jobs: %{value}<extra></extra>"
+                                )
 
-            # Display job listings table using our custom component
-            display_custom_jobs_table(df_jobs)
+                                # Display chart
+                                st.plotly_chart(fig2, use_container_width=True)
+                        else:
+                            st.info("Company data not available for visualization")
+
+                # Display job listings table using our custom component
+                display_custom_jobs_table(df_jobs)
         except Exception as e:
             st.error(f"Error processing job data: {str(e)}")
             logger.error(f"Error processing job data: {str(e)}")
             logger.error(traceback.format_exc())
     else:
+        st.markdown(
+            "<h4 class='job-listing-header' style='margin-bottom:0; padding-bottom:0;'>"
+            "Found 0 jobs matching your criteria</h4>",
+            unsafe_allow_html=True,
+        )
         st.info("No job listings match your criteria")
 
     # Performance statistics

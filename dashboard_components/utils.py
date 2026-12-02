@@ -130,6 +130,20 @@ def fetch_data_with_params(endpoint, params_list, timeout=10):
         logger.error(traceback.format_exc())
         return None
 
+def dashboard_today():
+    """Calendar 'today' for dashboard filters, in US/Eastern.
+
+    The OCI host runs UTC. Using ``datetime.now().date()`` there flips to the
+    next calendar day while US evening is still "today", so a Today filter
+    matches zero jobs (and empty Plotly charts then crash the page).
+    """
+    try:
+        import pytz
+        return pd.Timestamp.now(tz=pytz.timezone("US/Eastern")).date()
+    except Exception:
+        return datetime.now().date()
+
+
 def format_job_date(date_str):
     """Format job date relative to Eastern Time (US/Eastern).
 

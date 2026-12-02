@@ -15,7 +15,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from dashboard_components.utils import fetch_data, fetch_data_with_params
+from dashboard_components.utils import dashboard_today, fetch_data, fetch_data_with_params
 from dashboard_components.custom_jobs_table import display_custom_jobs_table
 
 logger = logging.getLogger('job_tracker.dashboard.ai_jobs_page')
@@ -70,7 +70,8 @@ def display_ai_jobs_page():
     selected_companies = st.sidebar.multiselect("Companies", companies, default=[], key="ai_companies")
 
     # -- Fetch -----------------------------------------------------------
-    params = [("days", request_days)]
+    # +1 day so a UTC host still receives Eastern "today" rows after midnight UTC
+    params = [("days", request_days + 1)]
     params += [("category", c) for c in selected_categories]
     params += [("company", c) for c in selected_companies]
     if search_term:
@@ -84,47 +85,53 @@ def display_ai_jobs_page():
         return
 
     try:
-        today = datetime.now().date()
+        today = dashboard_today()
         df = _apply_date_rule(pd.DataFrame(jobs), date_rule, today)
 
         # Counts are taken after every filter, so they match the table below
         st.subheader(f"{len(df)} jobs · {time_label.lower()}")
-        exploded = df.explode("categories")
+        if df.empty:
+            st.info("No jobs in this exact date window.")
+            return
+
+        exploded = df.explode("categories").dropna(subset=["categories"])
         counts = exploded["categories"].value_counts()
         metric_cols = st.columns(len(selected_categories))
         for col, name in zip(metric_cols, selected_categories):
             col.metric(name, int(counts.get(name, 0)))
 
-        if df.empty:
-            st.info("No jobs in this exact date window.")
-            return
-
         chart_left, chart_right = st.columns(2)
         with chart_left:
-            by_day = (
-                exploded.assign(date_posted=pd.to_datetime(exploded["date_posted"]))
-                .groupby([pd.Grouper(key="date_posted", freq="D"), "categories"])
-                .size()
-                .reset_index(name="jobs")
-            )
-            fig = px.bar(
-                by_day, x="date_posted", y="jobs", color="categories",
-                title="Jobs by category and posted date",
-                labels={"date_posted": "Posted", "jobs": "Jobs", "categories": "Category"},
-            )
-            fig.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20), xaxis=dict(tickformat="%Y-%m-%d"))
-            st.plotly_chart(fig, use_container_width=True)
+            if exploded.empty:
+                st.info("No category data for charts.")
+            else:
+                by_day = (
+                    exploded.assign(date_posted=pd.to_datetime(exploded["date_posted"]))
+                    .groupby([pd.Grouper(key="date_posted", freq="D"), "categories"])
+                    .size()
+                    .reset_index(name="jobs")
+                )
+                fig = px.bar(
+                    by_day, x="date_posted", y="jobs", color="categories",
+                    title="Jobs by category and posted date",
+                    labels={"date_posted": "Posted", "jobs": "Jobs", "categories": "Category"},
+                )
+                fig.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20), xaxis=dict(tickformat="%Y-%m-%d"))
+                st.plotly_chart(fig, use_container_width=True)
 
         with chart_right:
             top = df["company"].value_counts().nlargest(15).reset_index()
             top.columns = ["company", "jobs"]
-            fig = px.treemap(
-                top, path=["company"], values="jobs", color="jobs",
-                color_continuous_scale="blues", title="Top companies",
-            )
-            fig.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20))
-            fig.update_traces(textinfo="label+value")
-            st.plotly_chart(fig, use_container_width=True)
+            if top.empty:
+                st.info("No company data for charts.")
+            else:
+                fig = px.treemap(
+                    top, path=["company"], values="jobs", color="jobs",
+                    color_continuous_scale="blues", title="Top companies",
+                )
+                fig.update_layout(height=350, margin=dict(l=20, r=20, t=40, b=20))
+                fig.update_traces(textinfo="label+value")
+                st.plotly_chart(fig, use_container_width=True)
 
         display_custom_jobs_table(df)
 
