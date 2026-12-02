@@ -19,6 +19,7 @@ import multiprocessing
 import os
 import re
 import sys
+import tempfile
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -1012,8 +1013,56 @@ def _crash_result(name, exc):
     }
 
 
+_CYCLE_LOCK_PATH = os.path.join(
+    tempfile.gettempdir(), "job_tracker_scraper_cycle.lock"
+)
+
+
+def _acquire_cycle_lock():
+    """Take the cross-process "one scraper cycle at a time" lock.
+
+    max_instances=1 only covers a single scheduler. A deploy can leave the old
+    cycle running while the new API process starts another, and manual
+    ``python -c "from app.scheduler.jobs import run_all_scrapers; ..."`` runs add
+    more. Each extra cycle doubles Workday requests from the same client IP and
+    doubles pool memory, which shows up as a 429 storm and BrokenProcessPool.
+    flock is released by the kernel when the process exits, so a crash cannot
+    leave a stale lock behind. Returns the open handle, or None when busy.
+    """
+    try:
+        import fcntl
+    except ImportError:  # Windows dev/tests: no flock, keep running
+        return True
+    try:
+        handle = open(_CYCLE_LOCK_PATH, "w")
+    except OSError as exc:  # unwritable temp dir must not stop scraping
+        logger.warning("Could not open scraper cycle lock %s: %s", _CYCLE_LOCK_PATH, exc)
+        return True
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _release_cycle_lock(handle):
+    if handle is True:
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 def run_all_scrapers(days_back=7):
     """Run every scraper, several at once, and record each result as it lands.
+
+    Only one cycle runs at a time across the whole host: a second caller (cron,
+    manual kick, or a scheduler that survived a deploy) skips this trigger
+    instead of doubling the Workday request rate.
 
     Scrapers run in worker processes (each with its own stdout, so printed
     errors stay attributed to the right scraper). Results come back here and
@@ -1030,6 +1079,20 @@ def run_all_scrapers(days_back=7):
     every still-queued scraper as failed. On pool death we recreate the pool
     and continue with whatever is left.
     """
+    lock = _acquire_cycle_lock()
+    if lock is None:
+        logger.warning(
+            "Another scraper cycle is already running; skipping this trigger"
+        )
+        return
+    try:
+        _run_scraper_cycle(days_back)
+    finally:
+        _release_cycle_lock(lock)
+
+
+def _run_scraper_cycle(days_back=7):
+    """One scraper cycle; the caller holds the cross-process cycle lock."""
     started = datetime.now(timezone.utc)
     reset_global_stats()
 
