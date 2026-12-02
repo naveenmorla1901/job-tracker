@@ -1,6 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
-SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite, Phenom).
+SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite, Phenom,
+TeamTailor, JazzHR).
 Each fetcher returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
@@ -527,6 +528,19 @@ def _successfactors_date(value):
     return parsed.astimezone(timezone.utc)
 
 
+def _successfactors_list_date(text):
+    """Parse dates shown on SF search rows (e.g. ``1 Dec 2026``)."""
+    value = (text or "").strip()
+    if not value:
+        return None
+    for fmt in ("%d %b %Y", "%m/%d/%Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return _successfactors_date(value)
+
+
 def _successfactors_search(search_url, role):
     """Return candidate job cards for one quoted-phrase search."""
     phrase = _search_phrase(role)
@@ -556,11 +570,15 @@ def _successfactors_search(search_url, role):
             if not match:
                 continue
             location_el = row.select_one("td.colLocation span.jobLocation")
+            date_el = row.select_one("span.jobDate")
             candidates.append({
                 "job_title": link.get_text(" ", strip=True),
                 "job_id": match.group(1),
                 "location": location_el.get_text(" ", strip=True) if location_el else "N/A",
                 "job_url": urljoin(search_url, href),
+                "_posted": _successfactors_list_date(
+                    date_el.get_text(" ", strip=True) if date_el else ""
+                ),
             })
         if len(rows) < _SF_PAGE_SIZE:
             break
@@ -606,13 +624,22 @@ def fetch_successfactors_jobs(search_url, roles, days=7):
                     detail = future.result()
                 except Exception as exc:
                     failures.append(exc)
+                    posted = job.get("_posted")
+                    jobs.append({
+                        **{k: v for k, v in job.items() if k != "_posted"},
+                        "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+                        "employment_type": "N/A",
+                        "description": "N/A",
+                        "_posted": posted,
+                    })
                     continue
+                posted = detail["posted"] or job.get("_posted")
                 jobs.append({
-                    **job,
-                    "date_posted": detail["posted"].strftime("%Y-%m-%d") if detail["posted"] else None,
+                    **{k: v for k, v in job.items() if k != "_posted"},
+                    "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
                     "employment_type": "N/A",
                     "description": detail["description"],
-                    "_posted": detail["posted"],
+                    "_posted": posted,
                 })
     if failures:
         print(f"Error fetching {len(failures)} job detail(s): {failures[0]}")
@@ -649,27 +676,29 @@ def _talentbrew_detail(job_url):
     return {}
 
 
-def _talentbrew_page(base_url, role, page):
+def _talentbrew_page(base_url, role, page, search_type="1"):
     keyword = _search_phrase(role) or role
     response = requests.get(
-        f"{base_url}/search-jobs/results",
+        f"{base_url.rstrip('/')}/search-jobs/results",
         params={
             "ActiveFacetID": "0",
             "CurrentPage": str(page),
             "RecordsPerPage": str(_TB_PAGE_SIZE),
+            "DistanceRadius": "0",
             "SearchResultsModuleName": "Search Results",
             "SearchFiltersModuleName": "Search Filters",
             "SortCriteria": "0",
             "SortDirection": "1",
-            "SearchType": "1",
+            "SearchType": str(search_type),
             "SearchResultType": "0",
+            "ResultsType": "0",
             "Keywords": keyword,
         },
         headers={
             **HEADERS,
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"{base_url}/search-jobs?k={quote(keyword)}",
+            "Referer": f"{base_url.rstrip('/')}/search-jobs?k={quote(keyword)}",
         },
         timeout=30,
     )
@@ -678,57 +707,107 @@ def _talentbrew_page(base_url, role, page):
     return BeautifulSoup(payload.get("results") or "", "html.parser")
 
 
+def _talentbrew_parse_items(soup, base_url, seen):
+    """Parse classic and compact TalentBrew result markup into job dicts."""
+    jobs = []
+    items = soup.select("li.search-results-list__list-item")
+    if items:
+        for item in items:
+            link = item.select_one("a.sr-job-link")
+            if not link:
+                continue
+            href = link.get("href") or ""
+            job_id = link.get("data-job-id") or ""
+            if not href or not job_id or job_id in seen:
+                continue
+            title_el = link.select_one("h2")
+            title = title_el.get_text(" ", strip=True) if title_el else ""
+            if not title:
+                continue
+            seen.add(job_id)
+            location_el = item.select_one("span.job-location")
+            location = location_el.get_text(" ", strip=True) if location_el else "N/A"
+            date_el = item.select_one("span.job-date-posted")
+            date_text = date_el.get_text(" ", strip=True) if date_el else ""
+            date_match = _TB_DATE_RE.search(date_text)
+            posted = None
+            if date_match:
+                try:
+                    posted = datetime.strptime(date_match.group(1), "%m/%d/%Y").replace(
+                        tzinfo=timezone.utc
+                    )
+                except ValueError:
+                    posted = None
+            jobs.append({
+                "job_title": title,
+                "job_id": job_id,
+                "location": location,
+                "job_url": urljoin(base_url, href),
+                "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+                "employment_type": "N/A",
+                "description": "N/A",
+                "_posted": posted,
+            })
+        return jobs, len(items)
+
+    # Compact Radancy markup (e.g. Cargill): bare <li><a href="/.../job/.../ID">Title Loc</a>
+    compact = 0
+    for link in soup.select("a[href*='/job/']"):
+        href = link.get("href") or ""
+        match = re.search(r"/(\d+)/?$", urlparse(href).path)
+        if not match:
+            continue
+        job_id = match.group(1)
+        if job_id in seen:
+            continue
+        raw = link.get_text(" ", strip=True)
+        if not raw:
+            continue
+        location_el = link.select_one("div.job-location, span.job-location")
+        location = location_el.get_text(" ", strip=True) if location_el else "N/A"
+        title = raw
+        if location != "N/A" and raw.endswith(location):
+            title = raw[: -len(location)].strip(" |-") or raw
+        seen.add(job_id)
+        compact += 1
+        # No list date on compact cards; keep as "now" so role matches still surface.
+        posted = datetime.now(timezone.utc)
+        jobs.append({
+            "job_title": title,
+            "job_id": job_id,
+            "location": location,
+            "job_url": urljoin(base_url, href),
+            "date_posted": posted.strftime("%Y-%m-%d"),
+            "employment_type": "N/A",
+            "description": "N/A",
+            "_posted": posted,
+        })
+    return jobs, compact
+
+
 def fetch_talentbrew_jobs(base_url, roles, days=7):
     """Jobs from a TalentBrew site's search results, grouped by role."""
     jobs = []
     seen = set()
     for role in roles:
-        for page in range(1, _TB_MAX_PAGES + 1):
-            try:
-                soup = _talentbrew_page(base_url, role, page)
-            except Exception as exc:
-                print(f"Error fetching {role} jobs: {exc}")
-                break
-            items = soup.select("li.search-results-list__list-item")
-            if not items:
-                break
-            for item in items:
-                link = item.select_one("a.sr-job-link")
-                if not link:
-                    continue
-                href = link.get("href") or ""
-                job_id = link.get("data-job-id") or ""
-                if not href or not job_id or job_id in seen:
-                    continue
-                title_el = link.select_one("h2")
-                title = title_el.get_text(" ", strip=True) if title_el else ""
-                if not title:
-                    continue
-                seen.add(job_id)
-                location_el = item.select_one("span.job-location")
-                location = location_el.get_text(" ", strip=True) if location_el else "N/A"
-                date_el = item.select_one("span.job-date-posted")
-                date_text = date_el.get_text(" ", strip=True) if date_el else ""
-                date_match = _TB_DATE_RE.search(date_text)
-                posted = None
-                if date_match:
-                    try:
-                        posted = datetime.strptime(date_match.group(1), "%m/%d/%Y").replace(
-                            tzinfo=timezone.utc
-                        )
-                    except ValueError:
-                        posted = None
-                jobs.append({
-                    "job_title": title,
-                    "job_id": job_id,
-                    "location": location,
-                    "job_url": urljoin(base_url, href),
-                    "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
-                    "employment_type": "N/A",
-                    "description": "N/A",
-                    "_posted": posted,
-                })
-            if len(items) < _TB_PAGE_SIZE:
+        got_any = False
+        for search_type in ("1", "5"):
+            page_jobs = 0
+            for page in range(1, _TB_MAX_PAGES + 1):
+                try:
+                    soup = _talentbrew_page(base_url, role, page, search_type=search_type)
+                except Exception as exc:
+                    print(f"Error fetching {role} jobs: {exc}")
+                    break
+                parsed, item_count = _talentbrew_parse_items(soup, base_url, seen)
+                if not item_count:
+                    break
+                jobs.extend(parsed)
+                page_jobs += item_count
+                got_any = True
+                if item_count < _TB_PAGE_SIZE:
+                    break
+            if got_any:
                 break
 
     # Fetch descriptions only for recent jobs that actually match a role.
@@ -1680,3 +1759,131 @@ def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=5
             "_posted": posted,
         })
     return _by_role(normalized, roles, days)
+
+
+# --- TeamTailor --------------------------------------------------------------
+
+def fetch_teamtailor_jobs(board_host, roles, days=7):
+    """Jobs from a TeamTailor careers site via its public JSON feed.
+
+    ``board_host`` is the hostname only, e.g. ``heliocampus.teamtailor.com`` or
+    ``swishanalytics.na.teamtailor.com``.
+    """
+    host = board_host.replace("https://", "").replace("http://", "").strip("/")
+    feed_url = f"https://{host}/jobs.json"
+    try:
+        response = requests.get(feed_url, headers=HEADERS, timeout=30)
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        raise RuntimeError(f"TeamTailor board {host}: {exc}") from exc
+
+    jobs = []
+    for item in payload.get("items") or []:
+        posted = _parse_iso(item.get("date_published") or item.get("date_modified"))
+        job_url = item.get("url") or ""
+        job_id = str(item.get("id") or "")
+        if not job_id and job_url:
+            job_id = urlparse(job_url).path.rstrip("/").split("/")[-1]
+        jobs.append({
+            "job_title": item.get("title") or "N/A",
+            "job_id": job_id or job_url,
+            "location": "N/A",
+            "job_url": job_url or f"https://{host}/jobs",
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "N/A",
+            "description": _clean(item.get("content_html") or item.get("content_text") or "N/A"),
+            "_posted": posted,
+        })
+    return _by_role(jobs, roles, days)
+
+
+# --- JazzHR / applytojob -----------------------------------------------------
+
+_JAZZ_JOB_HREF = re.compile(r"/apply/([A-Za-z0-9]+)/([^/\"?#]+)")
+
+
+def fetch_jazzhr_jobs(board, roles, days=7):
+    """Jobs from ``https://<board>.applytojob.com/apply``.
+
+    JazzHR public boards rarely expose a reliable ``datePosted``. Listings that
+    have no date are treated as posted "now" so role matches still surface;
+    boards with true dates keep them.
+    """
+    list_url = f"https://{board}.applytojob.com/apply/"
+    try:
+        response = requests.get(list_url, headers=HTML_HEADERS, timeout=30)
+        response.raise_for_status()
+    except Exception as exc:
+        raise RuntimeError(f"JazzHR board {board}: {exc}") from exc
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    now = datetime.now(timezone.utc)
+    listings = []
+    seen = set()
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"]
+        match = _JAZZ_JOB_HREF.search(href)
+        if not match:
+            continue
+        job_id = match.group(1)
+        if job_id in seen:
+            continue
+        title = anchor.get_text(" ", strip=True)
+        if not title or title.lower().startswith("view all"):
+            continue
+        seen.add(job_id)
+        job_url = urljoin(list_url, href)
+        listings.append((job_id, title, job_url))
+
+    jobs = []
+    for job_id, title, job_url in listings:
+        posted = now
+        location = "N/A"
+        description = "N/A"
+        try:
+            detail = requests.get(job_url, headers=HTML_HEADERS, timeout=20)
+            detail.raise_for_status()
+            detail_soup = BeautifulSoup(detail.text, "html.parser")
+            for script in detail_soup.find_all("script", {"type": "application/ld+json"}):
+                try:
+                    data = json.loads(script.string or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(data, list):
+                    data = next(
+                        (item for item in data if item.get("@type") == "JobPosting"),
+                        {},
+                    )
+                if data.get("@type") != "JobPosting":
+                    continue
+                posted = _parse_iso(data.get("datePosted")) or posted
+                description = _clean(data.get("description") or description)
+                loc = data.get("jobLocation")
+                if isinstance(loc, dict):
+                    loc = loc.get("address") or loc
+                if isinstance(loc, dict):
+                    location = ", ".join(
+                        filter(
+                            None,
+                            [
+                                loc.get("addressLocality"),
+                                loc.get("addressRegion"),
+                                loc.get("addressCountry"),
+                            ],
+                        )
+                    ) or location
+                break
+        except Exception:
+            pass
+        jobs.append({
+            "job_title": title,
+            "job_id": job_id,
+            "location": location,
+            "job_url": job_url,
+            "date_posted": posted.strftime("%Y-%m-%d"),
+            "employment_type": "N/A",
+            "description": description,
+            "_posted": posted,
+        })
+    return _by_role(jobs, roles, days)
