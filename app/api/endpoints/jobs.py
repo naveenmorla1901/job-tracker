@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
-from typing import Annotated, List, Optional, Union
+from typing import List, Optional, Union
 from collections import Counter
 from datetime import datetime, timedelta
 import logging
@@ -80,9 +80,9 @@ def get_jobs(
     days: Optional[int] = Query(None, description="Jobs posted within last N days"),
     limit: int = Query(100, le=1000),
     offset: int = Query(0, ge=0),
-    location_scope: Annotated[str, Query(description=_LOCATION_SCOPE_DOC)] = SCOPE_ANY,
-    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
-    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
+    location_scope: str = Query(SCOPE_ANY, description=_LOCATION_SCOPE_DOC),
+    sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
+    level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
 ):
     """
     Get job listings with enhanced filtering
@@ -239,9 +239,9 @@ def get_matching_jobs(
     search: Optional[str] = None,
     limit: int = Query(200, le=1000),
     offset: int = Query(0, ge=0),
-    location_scope: Annotated[Optional[str], Query(description=_LOCATION_SCOPE_DOC)] = None,
-    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
-    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
+    location_scope: Optional[str] = Query(None, description=_LOCATION_SCOPE_DOC),
+    sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
+    level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
 ):
     """Active jobs ranked against config/profile.yaml.
 
@@ -384,9 +384,9 @@ def get_ai_ds_jobs(
     category: Optional[List[str]] = Query(None, description="Subset of /ai-ds/categories"),
     company: Optional[List[str]] = Query(None),
     search: Optional[str] = None,
-    location_scope: Annotated[str, Query(description=_LOCATION_SCOPE_DOC)] = SCOPE_ANY,
-    sponsorship: Annotated[str, Query(description=_SPONSORSHIP_DOC)] = SPONSOR_ANY,
-    level: Annotated[Optional[List[str]], Query(description=f"Any of {LEVELS}")] = None,
+    location_scope: str = Query(SCOPE_ANY, description=_LOCATION_SCOPE_DOC),
+    sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
+    level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
 ):
     """Active AI / data jobs, classified by title on the server.
 
