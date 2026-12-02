@@ -3,10 +3,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from concurrent.futures import (
     FIRST_COMPLETED,
-    BrokenProcessPool,
     ProcessPoolExecutor,
     wait,
 )
+# BrokenProcessPool lives in process.py; concurrent.futures only re-exports it
+# on Python 3.11+. The OCI host still runs 3.8.
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta, timezone
 import contextlib
 import importlib
