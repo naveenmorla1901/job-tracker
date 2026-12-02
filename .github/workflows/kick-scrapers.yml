@@ -11,6 +11,11 @@ on:
         options:
           - columbus
           - full
+      scraper:
+        description: "Single scraper module to run (overrides mode; empty = mode)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   kick:
@@ -21,19 +26,30 @@ jobs:
           ssh-private-key: ${{ secrets.DEPLOYMENT_PRIVATE_KEY }}
 
       - name: Start scrapers and capture logs
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          SCRAPER: ${{ github.event.inputs.scraper }}
         run: |
           mkdir -p ~/.ssh
           ssh-keyscan -t ed25519 170.9.227.112 >> ~/.ssh/known_hosts
-          MODE='${{ github.event.inputs.mode }}'
-          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 "MODE='$MODE' bash -s" <<'EOF'
+          case "$SCRAPER" in
+            "" ) ;;
+            *[!a-z0-9_]*) echo "invalid scraper name: $SCRAPER"; exit 2 ;;
+          esac
+          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 "MODE='$MODE' SCRAPER='$SCRAPER' bash -s" <<'EOF'
           set -e
           cd /home/ubuntu/job-tracker
           curl -sf http://localhost:8001/api/health >/dev/null
           pkill -f "scraper_kick_runner.py" || true
           pkill -f "scripts/run_scraper_cycle.py" || true
+          pkill -f "scripts/run_one_scraper.py" || true
           sleep 2
 
-          if [ "$MODE" = "full" ]; then
+          if [ -n "$SCRAPER" ]; then
+            : > scraper_kick.log
+            nohup ./venv/bin/python -u scripts/run_one_scraper.py "$SCRAPER" >> scraper_kick.log 2>&1 &
+            echo "started single scraper $SCRAPER pid $!"
+          elif [ "$MODE" = "full" ]; then
             # Must run as a real module/script under job-tracker so spawn workers
             # re-import cleanly. A /tmp runner makes ProcessPool die immediately.
             : > scraper_kick.log

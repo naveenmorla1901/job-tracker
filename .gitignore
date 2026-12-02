@@ -40,6 +40,9 @@ job_tracker.log
 dashboard.env
 .job_tracker/
 
+# Local scraper repair progress (per-machine ledger)
+daily_reports/scraper_repair/
+
 # IDE - Cursor
 .cursor/
 

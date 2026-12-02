@@ -41,12 +41,20 @@ Run `/daily-job-portals` in a fresh session, or paste
 inventories every portal (`scrape=TRUE` first), audits the deployed dashboard's
 scraper statuses, and adds or updates scraper coverage.
 
+Run `/repair-scrapers` for dashboard-only repair. It skips the sheet, works one
+failed portal at a time from diagnosis through deploy, and stores progress in
+`daily_reports/scraper_repair/ledger.json` (local, gitignored) so the next run
+resumes.
+
 Helper commands:
 
 ```bash
 python scripts/job_portal_sheet.py --scrape all --coverage --probe --summary
 python scripts/dashboard_audit.py --summary
 python scripts/verify_scraper.py <slug> --days 8 --check-urls 3
+python scripts/probe_board.py <careers-url>
+python scripts/scraper_repair_state.py show
+python scripts/run_one_scraper.py <slug> --dry-run
 ```
 
 Dashboard credentials are read from `~/.job_tracker/dashboard.env`; never

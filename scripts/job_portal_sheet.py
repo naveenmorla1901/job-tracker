@@ -318,7 +318,7 @@ ATS_LINK_RE = re.compile(
 )
 
 
-def _probe(url: str) -> dict:
+def probe_url(url: str) -> dict:
     """Fetch an official careers page and look for an embedded ATS link."""
     if not re.match(r"^https?://", url or "", re.I):
         return {"ok": False, "error": "invalid or missing official URL"}
@@ -397,6 +397,10 @@ def _probe(url: str) -> dict:
             result.update({"ats": ats, "detected_url": link, "slug": slug})
             break
     return result
+
+
+# Backward-compatible alias; the daily sheet audit still calls the private name.
+_probe = probe_url
 
 
 def fetch_csv(url: str = CSV_URL) -> str:
