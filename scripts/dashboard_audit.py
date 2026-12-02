@@ -36,6 +36,7 @@ PROBLEM_STATUSES = ("partial", "failure", "interrupted", "unavailable")
 
 CLUSTERS = (
     ("429_rate_limit", ("429", "too many requests")),
+    ("worker_restart_limit", ("pool restart limit exceeded",)),
     ("worker_crash", ("brokenprocesspool", "worker failed", "process in the process pool")),
     ("workday_520", ("520", "cloudflare")),
     ("endpoint_missing", ("404", "410", "not found")),

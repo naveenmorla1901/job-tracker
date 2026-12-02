@@ -127,7 +127,9 @@ def test_talentbrew_filters_titles_and_dates(monkeypatch):
     """
     soup = BeautifulSoup(html, "html.parser")
     monkeypatch.setattr(
-        ats_boards, "_talentbrew_page", lambda base_url, role, page: soup
+        ats_boards,
+        "_talentbrew_page",
+        lambda base_url, role, page, search_type="1": soup,
     )
     monkeypatch.setattr(
         ats_boards,

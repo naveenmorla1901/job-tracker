@@ -148,8 +148,9 @@ Rules:
 - If the CSV fetch fails, retry once after 30 seconds. If it still fails, report
   the exact error and stop.
 - Keep artifacts in `$run`, never in the repo.
-- The tab is much larger than the `scrape=TRUE` list. At the last audit it had
-  1,155 rows and only 13 TRUE. Treat that as a baseline, never a constant.
+- The tab is much larger than the `scrape=TRUE` list. At the 2026-12-02 audit it
+  had 927 rows, 199 TRUE, 512 covered (55%). Treat those as a baseline, never a
+  constant; the tab is edited during the day.
 
 Build the run plan from the JSON, not from memory:
 
@@ -186,16 +187,18 @@ Read the output:
 
 - `Status counts` — how many scrapers are in each status.
 - `Error clusters` — stable buckets such as `429_rate_limit`, `worker_crash`,
-  `workday_520`, `timeout`, `endpoint_missing`, `tls`, `auth`, `upstream_5xx`,
-  `parse`, `connection`.
+  `worker_restart_limit`, `workday_520`, `timeout`, `endpoint_missing`, `tls`,
+  `auth`, `upstream_5xx`, `parse`, `connection`.
 - `First errors by cluster` — representative scraper and message.
 - The CSV has one row per problem with `scraper_name`, `company`, `status`,
   `cluster`, `jobs_added`, `jobs_updated`, `end_time`, `error_head`.
 
-At the last audit (2026-12-01) production had 142 partial and 82 failure rows;
-196 were `429_rate_limit` and 28 were `worker_crash`. Expect 429 to dominate
+At the 2026-12-02 audit production had about 100 failure and 170 partial rows;
+223 were `429_rate_limit`, 43 were `worker_restart_limit`, 1 was
+`endpoint_missing`, and 1 was a Workday maintenance page. Expect 429 to dominate
 until the Workday concurrency fix has run for a full cycle. Treat those numbers
-as a baseline, not a target.
+as a baseline, not a target: a Workday-wide maintenance window raises
+422/500/520 counts for every tenant at once and is not hundreds of scraper bugs.
 
 Also capture the healthy baseline:
 
@@ -258,7 +261,9 @@ Fix order:
 2. Confirm `app/scheduler/jobs.py` still uses
    `WORKDAY_MAX_CONCURRENCY=2` and `SCRAPER_WORKERS=6`. If a recent change
    raised them, lower them again.
-3. Confirm the pool still recycles workers with `max_tasks_per_child=8`.
+3. `max_tasks_per_child=8` is only passed to the pool on Python 3.11+; the
+   production host runs Python 3.8, so it is inert there. Do not treat worker
+   recycling as the 429 fix, and do not add pool options the host cannot run.
 4. If 429 persists at concurrency 2, raise the shared retry budget in
    `app/scrapers/__init__.py` to `total=6`, `status=6`, `backoff_factor=3`.
    Keep `respect_retry_after_header=True` and keep
@@ -273,24 +278,34 @@ If 429 persists at concurrency 2, serialize Workday scrapers in a dedicated
 queue or spread them across cycles. Do not disable retries, hide the error, or
 mark partial as success.
 
-### 3b. `worker_crash` / `BrokenProcessPool`
+### 3b. `worker_crash` / `worker_restart_limit` / `BrokenProcessPool`
 
-Symptom: many unrelated scrapers fail at once with
-`worker failed: BrokenProcessPool`. One worker died and took the pool with it;
-most of those scrapers are collateral, not individually broken.
+Two related symptoms:
+
+- `worker failed: BrokenProcessPool` — one worker died and took the pool with
+  it. Those scrapers are collateral, not individually broken.
+- `worker failed: BrokenProcessPool: pool restart limit exceeded` — the pool
+  died more than three times in one cycle. `run_all_scrapers` then leaves the
+  remaining scrapers for the next cycle instead of writing fake failures, so a
+  restart-limit cluster means the pool is unstable, not that those scrapers are
+  broken.
 
 Fix order:
 
-1. List every affected scraper from the CSV.
-2. Run each one standalone, sequentially:
+1. List every affected scraper from the CSV and note whether the message is a
+   plain crash or a restart-limit failure.
+2. Run the first three standalones, sequentially:
    `python scripts/verify_scraper.py <slug> --days 8`.
-3. If standalone succeeds, treat it as a pool/resource problem: confirm
-   `SCRAPER_WORKERS=6` and `max_tasks_per_child=8`. If a crash still breaks the
-   pool, add a retry pass that re-queues the remaining scrapers in a fresh pool
-   instead of marking them failed.
-4. If standalone crashes, fix that scraper first.
-5. Check **System Logs → System Info** for memory/CPU pressure.
-6. Do not report collateral failures as individual scraper bugs.
+3. If they pass, treat it as pool/resource pressure. Keep
+   `SCRAPER_WORKERS=6`; raising it makes both memory pressure and 429s worse.
+   The pool already restarts up to three times per cycle and re-queues the
+   unfinished scrapers, so do not add another retry layer.
+4. If a standalone crashes, fix that scraper first; a segfault or OOM kill in one
+   worker is what breaks the pool.
+5. Check **System Logs → System Info** for memory/CPU pressure and confirm the
+   host is not swapping.
+6. Do not report collateral failures as individual scraper bugs, and do not
+   "fix" a restart-limit cluster by disabling scrapers.
 
 ### 3c. `workday_520` / `upstream_5xx`
 
@@ -302,6 +317,20 @@ and confirm the board URL. Only then change the scraper.
 
 The board moved or the site slug changed. Re-run the sheet probe for that row,
 update `API_URL`/`BASE_URL` from the live board, and verify. Do not guess a pod.
+
+If the company merged or was acquired, the old board may be gone with no usable
+replacement:
+
+- Open the live careers page and find the board it links to before editing the
+  scraper.
+- Point the scraper at the successor board only when that board actually carries
+  the company's roles. Do not map a merged brand onto a parent board that mixes
+  thousands of unrelated jobs.
+- If there is no dedicated board, report the scraper as retired and ask the user
+  before deleting it or removing its `COMPANY_NAMES` entry.
+- Current example: `x` still points at `boards-api.greenhouse.io/v1/boards/xai`,
+  which 404s. x.ai/careers now serves the SpaceX Greenhouse board, and X is not
+  in the Job Portal tab, so `x` is a stale scraper rather than a missing portal.
 
 ### 3e. `timeout` / `connection`
 

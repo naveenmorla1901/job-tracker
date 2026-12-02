@@ -22,6 +22,9 @@ def test_load_env_file_ignores_comments_and_quotes(tmp_path):
 def test_classify_error_buckets_common_failures():
     assert audit.classify_error("429 Client Error: Too Many Requests") == "429_rate_limit"
     assert audit.classify_error("worker failed: BrokenProcessPool") == "worker_crash"
+    assert audit.classify_error(
+        "worker failed: BrokenProcessPool: pool restart limit exceeded"
+    ) == "worker_restart_limit"
     assert audit.classify_error("520 Server Error") == "workday_520"
     assert audit.classify_error("ReadTimeout: request timed out") == "timeout"
     assert audit.classify_error("404 Client Error: Not Found") == "endpoint_missing"
