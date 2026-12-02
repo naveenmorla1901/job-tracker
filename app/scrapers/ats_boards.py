@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
 SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite, Phenom,
-TeamTailor, JazzHR).
+TeamTailor, JazzHR, Comeet).
 Each fetcher returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
@@ -188,7 +188,7 @@ def _greenhouse_programs(job):
     return values
 
 
-def fetch_greenhouse_jobs(board, roles, days=7, program=None):
+def fetch_greenhouse_jobs(board, roles, days=7, program=None, exclude_program=None):
     """Jobs from https://job-boards.greenhouse.io/<board> grouped by role.
 
     The list endpoint is fetched without ``content=true``: large boards such as
@@ -197,7 +197,8 @@ def fetch_greenhouse_jobs(board, roles, days=7, program=None):
     recent postings whose titles match a searched role.
 
     ``program`` keeps only postings whose "Program" metadata contains that
-    value, for boards that host more than one employer program.
+    value, and ``exclude_program`` drops postings carrying it, for boards that
+    host more than one employer program.
     """
     response = requests.get(
         f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs",
@@ -206,7 +207,10 @@ def fetch_greenhouse_jobs(board, roles, days=7, program=None):
     response.raise_for_status()
     jobs = []
     for job in response.json().get("jobs", []):
-        if program and program not in _greenhouse_programs(job):
+        programs = _greenhouse_programs(job)
+        if program and program not in programs:
+            continue
+        if exclude_program and exclude_program in programs:
             continue
         posted = _parse_iso(job.get("first_published") or job.get("updated_at"))
         jobs.append({
@@ -1903,6 +1907,61 @@ def fetch_jazzhr_jobs(board, roles, days=7):
             "job_url": job_url,
             "date_posted": posted.strftime("%Y-%m-%d"),
             "employment_type": "N/A",
+            "description": description,
+            "_posted": posted,
+        })
+    return _by_role(jobs, roles, days)
+
+
+def fetch_comeet_jobs(company_uid, token, roles, days=7):
+    """Jobs from Comeet's public careers API, grouped by role.
+
+    ``company_uid`` is the Comeet company id (e.g. ``2B.001``) and ``token`` is
+    the public careers-page token embedded in the hosted board HTML.
+    """
+    response = requests.get(
+        f"https://www.comeet.co/careers-api/2.0/company/{company_uid}/positions",
+        params={"details": "true", "token": token},
+        headers=HEADERS,
+        timeout=30,
+    )
+    response.raise_for_status()
+    jobs = []
+    for posting in response.json() or []:
+        posted = _parse_iso(posting.get("time_updated"))
+        location = posting.get("location") or {}
+        if isinstance(location, dict):
+            parts = [
+                location.get("city"),
+                location.get("state"),
+                location.get("country"),
+            ]
+            if location.get("is_remote"):
+                parts.append("Remote")
+            location_name = ", ".join(part for part in parts if part) or location.get("name") or "N/A"
+        else:
+            location_name = location or "N/A"
+        details = posting.get("details") or []
+        description = "N/A"
+        if isinstance(details, list):
+            chunks = [
+                item.get("value")
+                for item in details
+                if isinstance(item, dict) and item.get("value")
+            ]
+            if chunks:
+                description = _clean("\n\n".join(chunks))
+        jobs.append({
+            "job_title": posting.get("name", "N/A"),
+            "job_id": str(posting.get("uid") or posting.get("internal_use_custom_id") or ""),
+            "location": location_name,
+            "job_url": (
+                posting.get("url_active_page")
+                or posting.get("url_comeet_hosted_page")
+                or posting.get("position_url")
+            ),
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": posting.get("employment_type") or "N/A",
             "description": description,
             "_posted": posted,
         })

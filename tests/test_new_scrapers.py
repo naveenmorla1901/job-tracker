@@ -572,6 +572,55 @@ def test_greenhouse_program_filter_keeps_only_the_merged_company(monkeypatch):
     assert jobs[0]["description"] == "Python SQL LLM"
 
 
+def test_spacex_scraper_leaves_out_the_merged_xai_program(monkeypatch):
+    """SpaceX's board carries the SpaceXSI (xAI) program; it belongs to the x scraper."""
+    published = datetime.now(timezone.utc).isoformat()
+    list_payload = {
+        "jobs": [
+            {
+                "id": 21,
+                "title": "Data Scientist",
+                "location": {"name": "Hawthorne, CA"},
+                "absolute_url": "https://boards.greenhouse.io/spacex/jobs/21",
+                "first_published": published,
+                "metadata": [
+                    {"name": "Program", "value": ["Starlink"], "value_type": "multi_select"}
+                ],
+            },
+            {
+                "id": 22,
+                "title": "Data Scientist",
+                "location": {"name": "Palo Alto, CA"},
+                "absolute_url": "https://boards.greenhouse.io/spacex/jobs/22",
+                "first_published": published,
+                "metadata": [
+                    {"name": "Program", "value": ["SpaceXSI"], "value_type": "multi_select"}
+                ],
+            },
+            {
+                "id": 23,
+                "title": "Data Scientist",
+                "location": {"name": "Hawthorne, CA"},
+                "absolute_url": "https://boards.greenhouse.io/spacex/jobs/23",
+                "first_published": published,
+            },
+        ]
+    }
+
+    def fake_get(url, *args, **kwargs):
+        if url.endswith("/jobs/21") or url.endswith("/jobs/23"):
+            return _FakeResponse({"content": "<p>Python SQL LLM</p>"})
+        return _FakeResponse(list_payload)
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    from app.scrapers import spacex as spacex_scraper
+
+    result = spacex_scraper.get_spacex_jobs(["Data Scientist"], days=7)
+
+    assert [job["job_id"] for job in result["Data Scientist"]] == ["21", "23"]
+
+
 def test_workday_board_fetcher_skips_old_and_fetches_details(monkeypatch):
     recent = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     postings = [
@@ -899,3 +948,76 @@ def test_nxp_reports_upstream_outage(monkeypatch, capsys):
 
     assert result["Data Engineer"] == []
     assert "SCRAPER_UNAVAILABLE" in capsys.readouterr().out
+
+
+def test_comeet_fetcher_maps_fields_and_filters_dates(monkeypatch):
+    now = datetime.now(timezone.utc)
+    payload = [
+        {
+            "name": "AI Engineer",
+            "uid": "24.B61",
+            "time_updated": now.isoformat().replace("+00:00", "Z"),
+            "employment_type": "Full-time",
+            "url_active_page": "https://www.comeet.com/jobs/spines/2B.001/ai-engineer/24.B61",
+            "location": {"city": "Tel Aviv", "country": "IL", "is_remote": False},
+            "details": [{"value": "Build models"}],
+        },
+        {
+            "name": "Accountant",
+            "uid": "99.AAA",
+            "time_updated": now.isoformat().replace("+00:00", "Z"),
+            "employment_type": "Full-time",
+            "url_active_page": "https://www.comeet.com/jobs/spines/2B.001/accountant/99.AAA",
+            "location": {"city": "Remote", "is_remote": True},
+            "details": [],
+        },
+        {
+            "name": "Data Engineer",
+            "uid": "11.OLD",
+            "time_updated": (now - timedelta(days=30)).isoformat().replace("+00:00", "Z"),
+            "employment_type": "Full-time",
+            "url_active_page": "https://www.comeet.com/jobs/spines/2B.001/data-engineer/11.OLD",
+            "location": {"city": "Berlin", "country": "DE"},
+            "details": [],
+        },
+    ]
+    monkeypatch.setattr(
+        ats_boards.requests, "get", lambda *args, **kwargs: _FakeResponse(payload)
+    )
+
+    result = ats_boards.fetch_comeet_jobs(
+        "2B.001", "token", ["AI Engineer", "Data Engineer"], days=7
+    )
+
+    assert [job["job_id"] for job in result["AI Engineer"]] == ["24.B61"]
+    assert result["Data Engineer"] == []
+
+
+def test_tractian_keeps_undated_role_matches(monkeypatch):
+    from app.scrapers import tractian
+
+    html = '''
+    <a href="/jobs/job-1"
+       data-ph-capture-attribute-job_id="job-1"
+       data-ph-capture-attribute-job_title="AI Engineer"
+       data-ph-capture-attribute-department="Software Development"
+       data-ph-capture-attribute-location="Atlanta, GA"
+       data-ph-capture-attribute-work_type="hybrid">AI Engineer</a>
+    <a href="/jobs/job-2"
+       data-ph-capture-attribute-job_id="job-2"
+       data-ph-capture-attribute-job_title="Accountant"
+       data-ph-capture-attribute-department="Finance"
+       data-ph-capture-attribute-location="Remote"
+       data-ph-capture-attribute-work_type="remote">Accountant</a>
+    '''
+    monkeypatch.setattr(
+        tractian.requests, "get", lambda *args, **kwargs: type(
+            "R", (), {"text": html, "raise_for_status": lambda self: None}
+        )()
+    )
+    monkeypatch.setattr(tractian, "_detail", lambda url: (None, "Desc"))
+
+    result = tractian.get_tractian_jobs(["AI Engineer"], days=7)
+
+    assert [job["job_id"] for job in result["AI Engineer"]] == ["job-1"]
+    assert result["AI Engineer"][0]["date_posted"] is None
