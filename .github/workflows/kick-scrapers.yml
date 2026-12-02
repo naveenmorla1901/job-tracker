@@ -1,0 +1,27 @@
+name: Kick scraper cycle
+
+on:
+  workflow_dispatch:
+
+jobs:
+  kick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOYMENT_PRIVATE_KEY }}
+
+      - name: Start scraper cycle in background
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -t ed25519 170.9.227.112 >> ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 <<'EOF'
+          set -e
+          cd /home/ubuntu/job-tracker
+          nohup ./venv/bin/python -c 'from app.scheduler.jobs import run_all_scrapers; run_all_scrapers()' >> scraper_kick.log 2>&1 &
+          echo "started pid $!"
+          sleep 8
+          curl -sf http://localhost:8001/api/health
+          echo
+          tail -n 40 scraper_kick.log || true
+          EOF
