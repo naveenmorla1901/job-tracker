@@ -2,6 +2,15 @@ name: Kick scraper cycle
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "full cycle or columbus sample"
+        required: true
+        default: "columbus"
+        type: choice
+        options:
+          - columbus
+          - full
 
 jobs:
   kick:
@@ -11,17 +20,56 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.DEPLOYMENT_PRIVATE_KEY }}
 
-      - name: Start scraper cycle in background
+      - name: Start scrapers and capture logs
         run: |
           mkdir -p ~/.ssh
           ssh-keyscan -t ed25519 170.9.227.112 >> ~/.ssh/known_hosts
-          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 <<'EOF'
+          MODE='${{ github.event.inputs.mode }}'
+          ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 "MODE='$MODE' bash -s" <<'EOF'
           set -e
           cd /home/ubuntu/job-tracker
-          nohup ./venv/bin/python -c 'from app.scheduler.jobs import run_all_scrapers; run_all_scrapers()' >> scraper_kick.log 2>&1 &
+          curl -sf http://localhost:8001/api/health >/dev/null
+          # Kill prior manual kicks only (not the API)
+          pkill -f "scraper_kick_runner.py" || true
+          cat > /tmp/scraper_kick_runner.py <<'PY'
+          import os, sys, traceback
+          os.chdir("/home/ubuntu/job-tracker")
+          sys.path.insert(0, "/home/ubuntu/job-tracker")
+          mode = os.environ.get("MODE", "columbus")
+          print("mode=", mode, flush=True)
+          try:
+              if mode == "columbus":
+                  from app.scheduler.jobs import fetch_scraper_output, record_scraper_result, resolve_roles_for_scraper
+                  names = [
+                      "exl", "honda", "dhl", "anduril", "upstart", "dell",
+                      "pathrobotics", "elevancehealth", "ssctech", "igs",
+                      "lickingmemorial", "battelle", "mentorcliq", "teamdynamix",
+                      "emplifi", "nirvana",
+                  ]
+                  for name in names:
+                      print("running", name, flush=True)
+                      try:
+                          result = fetch_scraper_output(name, resolve_roles_for_scraper(name), 7)
+                          record_scraper_result(result)
+                          jobs = sum(len(v) for v in (result.get("jobs_data") or {}).values())
+                          print("done", name, "jobs=", jobs, "crash=", result.get("crash"), flush=True)
+                      except Exception as exc:
+                          print("FAILED", name, type(exc).__name__, exc, flush=True)
+                          traceback.print_exc()
+              else:
+                  from app.scheduler.jobs import run_all_scrapers
+                  print("starting full cycle", flush=True)
+                  run_all_scrapers()
+                  print("full cycle finished", flush=True)
+          except Exception:
+              traceback.print_exc()
+              raise
+          PY
+          nohup env MODE="$MODE" ./venv/bin/python -u /tmp/scraper_kick_runner.py >> scraper_kick.log 2>&1 &
           echo "started pid $!"
-          sleep 8
-          curl -sf http://localhost:8001/api/health
-          echo
-          tail -n 40 scraper_kick.log || true
+          sleep 20
+          echo "=== scraper_kick.log ==="
+          tail -n 80 scraper_kick.log || true
+          echo "=== processes ==="
+          ps -ef | grep -E 'scraper_kick_runner|uvicorn main' | grep -v grep || true
           EOF

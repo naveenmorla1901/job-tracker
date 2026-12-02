@@ -41,14 +41,16 @@ jobs:
           PY
           EOF
 
-      - name: Restart API and recheck
+      - name: Inspect scraper kick + live processes
         run: |
           ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 <<'EOF'
           set +e
           cd /home/ubuntu/job-tracker
-          sudo systemctl restart job-tracker-api
-          sleep 8
-          systemctl is-active job-tracker-api || true
+          echo "=== scraper_kick.log ==="
+          tail -n 200 scraper_kick.log || true
+          echo "=== python processes ==="
+          ps -ef | grep -E 'run_all_scrapers|fetch_scraper|uvicorn main|python -c' | grep -v grep || true
+          echo "=== recent api.log scraper lines ==="
+          grep -E 'Running |Process pool|scraper|workers|BrokenProcess|cycle' api.log | tail -n 80 || true
           curl -sf -m 5 http://localhost:8001/api/health && echo HEALTH_OK || echo HEALTH_FAIL
-          tail -n 80 api.log || true
           EOF
