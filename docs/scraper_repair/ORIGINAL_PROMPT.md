@@ -1,7 +1,8 @@
 # Scraper Repair Run — Saved Brief
 
 This file stores the request that started the scraper repair run and the rules
-that must survive across sessions. If the user says "continue", resume here.
+that must survive across sessions. If the user says "continue", keep repairing
+the live dashboard from here — not just the saved queue.
 
 ## The request
 
@@ -60,10 +61,42 @@ Snapshot at the time of writing:
   GitHub Actions workflows (`deploy.yml`, `kick-scrapers.yml`, `diagnose-api.yml`);
   there is no direct SSH from this machine.
 
-## Resuming
+## What "continue" means
 
-1. `python scripts/scraper_repair_state.py show`
-2. `python scripts/dashboard_audit.py --status all --json-out <artifact>.json`
-3. `python scripts/scraper_repair_state.py sync --audit <artifact>.json`
-4. `python scripts/scraper_repair_state.py next`, then follow
-   `.claude/commands/repair-scrapers.md` from Phase 3.
+"Continue" is the standing task, not a one-shot resume:
+
+> Audit the deployed dashboard, find every scraper whose last run did not work
+> properly, and repair them one at a time — diagnosis, fix the cause, local
+> verification, tests, commit, deploy, production proof — until nothing
+> actionable is left.
+
+The ledger is bookkeeping, **not** the list of record. The dashboard audit is the
+list of record: a scraper that was fine yesterday can break today, and one that
+was blocked yesterday may work now.
+
+Keep looping:
+
+1. `python scripts/dashboard_audit.py --status all --json-out <artifact>.json`
+   (the live dashboard is the source of truth).
+2. `python scripts/scraper_repair_state.py sync --audit <artifact>.json`
+   (adds new problems, reopens regressions, refreshes stale entries).
+3. `python scripts/scraper_repair_state.py next` and `claim <slug>`.
+4. Follow `.claude/commands/repair-scrapers.md` Phase 3 end to end: evidence,
+   root cause, fix, `verify_scraper.py`, focused tests, one-scraper commit,
+   push, deploy, production kick, confirm the dashboard status.
+5. `finish <slug> --status fixed|blocked|skipped` with the exact evidence.
+6. Go back to step 1 after each fix (fresh audit; do not batch several fixes).
+
+Rules of thumb for the recurring loop:
+
+- A `partial` run is still broken: jobs plus errors is not success.
+- `429_rate_limit`: the established fix is to stop the scraper making needless
+  requests — move it to the shared `fetch_workday_board_jobs` helper so it skips
+  out-of-window postings before fetching detail pages. Only mark it `blocked`
+  when the tenant throttles even a single request, and re-check it on the next
+  audit instead of leaving it parked.
+- `worker_crash` / `worker_restart_limit`: run
+  `scripts/cleanup_scraper_cycles.sh` and check memory before blaming the
+  scraper.
+- Do not stop after one portal unless the user asked for "just one" or a stop
+  condition applies.

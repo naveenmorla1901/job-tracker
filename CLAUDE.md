@@ -47,9 +47,10 @@ failed portal at a time from diagnosis through deploy, and stores progress in
 resumes.
 
 When the user says **"continue"** (or asks to resume the scraper repair run),
-read `docs/scraper_repair/ORIGINAL_PROMPT.md` and follow its "Resuming" steps.
-It holds the original request, the standing rules, and the current state; the
-ledger is the per-portal source of truth.
+read `docs/scraper_repair/ORIGINAL_PROMPT.md` and follow its "What 'continue'
+means" loop: re-audit the deployed dashboard, then fix the failing scrapers one
+at a time through deploy and production proof. The ledger is bookkeeping only —
+the fresh audit is the list of record.
 
 Helper commands:
 
