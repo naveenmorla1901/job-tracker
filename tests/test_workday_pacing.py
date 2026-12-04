@@ -6,8 +6,10 @@ import app.scrapers as scrapers
 
 @pytest.fixture(autouse=True)
 def _reset_budget():
+    scrapers._workday_blocked_until.clear()
     yield
     scrapers.set_workday_budget(None)
+    scrapers._workday_blocked_until.clear()
 
 
 class _FakeValue:
@@ -57,6 +59,19 @@ def test_workday_budget_disabled_does_not_touch_clock(monkeypatch):
     monkeypatch.setattr(scrapers.time, "sleep", fail)
     scrapers.set_workday_budget(None, 0.0, _FakeValue(0.0), _FakeLock())
     scrapers._wait_for_workday_slot()
+
+
+def test_rate_limit_blocks_host_for_cooldown(monkeypatch):
+    now = [500.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    host = "abbott.wd5.myworkdayjobs.com"
+
+    scrapers._workday_note_rate_limit(host)
+    assert scrapers._workday_is_blocked(host)
+    assert not scrapers._workday_is_blocked("other.wd5.myworkdayjobs.com")
+
+    now[0] += scrapers._WORKDAY_429_COOLDOWN + 1
+    assert not scrapers._workday_is_blocked(host)
 
 
 def test_set_workday_slots_is_concurrency_only():

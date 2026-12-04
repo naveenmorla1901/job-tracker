@@ -36,6 +36,19 @@ _workday_slots = None
 _workday_rate = 0.0
 _workday_next = None
 _workday_lock = None
+# A host that answers 429 is already over its limit; retrying every role for
+# the rest of the scraper just keeps the block alive. Skip that host for a
+# cooldown so one throttled board cannot stall the whole cycle.
+_WORKDAY_429_COOLDOWN = float(os.getenv("WORKDAY_429_COOLDOWN_SECONDS", "900"))
+_workday_blocked_until = {}
+
+
+def _workday_is_blocked(host):
+    return _workday_blocked_until.get(host, 0.0) > time.monotonic()
+
+
+def _workday_note_rate_limit(host):
+    _workday_blocked_until[host] = time.monotonic() + _WORKDAY_429_COOLDOWN
 
 
 def set_workday_budget(semaphore, requests_per_second=0.0, next_time=None, lock=None):
@@ -159,6 +172,16 @@ def _install_http_retries():
         response.request = request
         return response
 
+    def cooldown_response(request):
+        response = requests.Response()
+        response.status_code = 429
+        response._content = b"429 Too Many Requests (Workday host cooling down)"
+        response.headers["Content-Type"] = "text/plain; charset=utf-8"
+        response.encoding = "utf-8"
+        response.url = request.url
+        response.request = request
+        return response
+
     class ScraperAdapter(HTTPAdapter):
         def send(self, request, **kwargs):
             host = urlparse(request.url).hostname or ""
@@ -176,6 +199,8 @@ def _install_http_retries():
                 if age is not None and _run_state["days"] is not None and age > _run_state["days"] + 1:
                     return stand_in_page(request, age)
 
+            if workday and _workday_is_blocked(host):
+                return cooldown_response(request)
             if workday:
                 _wait_for_workday_slot()
             slots = _workday_slots if workday else None
@@ -187,6 +212,8 @@ def _install_http_retries():
                 if slots is not None:
                     slots.release()
 
+            if workday and response.status_code == 429:
+                _workday_note_rate_limit(host)
             if workday and in_run and response.status_code == 200:
                 if is_page:
                     response.content  # read the body now so the cached copy keeps it
