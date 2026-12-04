@@ -819,6 +819,23 @@ def test_illumina_uses_shared_workday_fetcher_with_us_facet(monkeypatch):
     ]
 
 
+def test_az_uses_shared_workday_fetcher(monkeypatch):
+    calls = []
+
+    def fake_fetch(api_url, base_url, roles, days=7, page_limit=20, applied_facets=None):
+        calls.append((api_url, base_url, roles, days, applied_facets))
+        return {role: [] for role in roles}
+
+    from app.scrapers import az
+
+    monkeypatch.setattr(az, "fetch_workday_board_jobs", fake_fetch)
+
+    result = az.get_az_jobs(["Data Scientist"], days=7)
+
+    assert result == {"Data Scientist": []}
+    assert calls == [(az.API_URL, az.BASE_URL, ["Data Scientist"], 7, None)]
+
+
 def test_toyota_only_processes_title_matches(monkeypatch):
     payload = {
         "total": 2,
