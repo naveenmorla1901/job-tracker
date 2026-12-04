@@ -46,6 +46,11 @@ failed portal at a time from diagnosis through deploy, and stores progress in
 `daily_reports/scraper_repair/ledger.json` (local, gitignored) so the next run
 resumes.
 
+When the user says **"continue"** (or asks to resume the scraper repair run),
+read `docs/scraper_repair/ORIGINAL_PROMPT.md` and follow its "Resuming" steps.
+It holds the original request, the standing rules, and the current state; the
+ledger is the per-portal source of truth.
+
 Helper commands:
 
 ```bash
