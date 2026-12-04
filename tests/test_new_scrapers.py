@@ -725,6 +725,100 @@ def test_workday_board_fetcher_uses_detail_date_when_posted_on_missing(monkeypat
     assert [job["job_id"] for job in result["Data Scientist"]] == ["R1"]
 
 
+def test_workday_board_fetcher_sends_applied_facets(monkeypatch):
+    payloads = []
+
+    def fake_post(url, *args, **kwargs):
+        payloads.append(kwargs.get("json"))
+        return _FakeResponse({"jobPostings": []})
+
+    monkeypatch.setattr(ats_boards.requests, "post", fake_post)
+
+    from app.scrapers.workday_utils import fetch_workday_board_jobs
+
+    fetch_workday_board_jobs(
+        "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/EXT/jobs",
+        "https://acme.wd1.myworkdayjobs.com/en-US/EXT",
+        ["Data Scientist"],
+        days=7,
+        applied_facets={"locationCountry": ["us"]},
+    )
+
+    assert payloads[0]["appliedFacets"] == {"locationCountry": ["us"]}
+
+
+def test_workday_board_fetcher_fetches_a_shared_detail_once(monkeypatch):
+    posting = {
+        "title": "Data Scientist",
+        "externalPath": "/job/Columbus/Data-Scientist_R1",
+        "locationsText": "Columbus, OH",
+        "postedOn": "Posted Today",
+    }
+    detail_calls = []
+    detail_html = (
+        '<script type="application/ld+json">'
+        '{"datePosted":"2026-01-01","description":"<p>Python</p>"}'
+        "</script>"
+    )
+
+    def fake_post(url, *args, **kwargs):
+        return _FakeResponse({"jobPostings": [posting]})
+
+    def fake_get(url, *args, **kwargs):
+        detail_calls.append(url)
+        return _FakeHtmlResponse(detail_html)
+
+    monkeypatch.setattr(ats_boards.requests, "post", fake_post)
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    from app.scrapers.workday_utils import fetch_workday_board_jobs
+
+    result = fetch_workday_board_jobs(
+        "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/EXT/jobs",
+        "https://acme.wd1.myworkdayjobs.com/en-US/EXT",
+        ["Data Scientist", "Data Engineer"],
+        days=7,
+    )
+
+    assert sorted(result) == ["Data Engineer", "Data Scientist"]
+    assert len(detail_calls) == 1
+
+
+def test_illumina_uses_shared_workday_fetcher_with_us_facet(monkeypatch):
+    calls = []
+
+    def fake_fetch(api_url, base_url, roles, days=7, page_limit=20, applied_facets=None):
+        calls.append(
+            {
+                "api_url": api_url,
+                "base_url": base_url,
+                "roles": roles,
+                "days": days,
+                "applied_facets": applied_facets,
+            }
+        )
+        return {role: [] for role in roles}
+
+    from app.scrapers import illumina
+
+    monkeypatch.setattr(illumina, "fetch_workday_board_jobs", fake_fetch)
+
+    result = illumina.get_illumina_jobs(["Data Scientist"], days=7)
+
+    assert result == {"Data Scientist": []}
+    assert calls == [
+        {
+            "api_url": illumina.API_URL,
+            "base_url": illumina.BASE_URL,
+            "roles": ["Data Scientist"],
+            "days": 7,
+            "applied_facets": {
+                "locationCountry": ["bc33aa3152ec42d4995f4791a106ed09"]
+            },
+        }
+    ]
+
+
 def test_toyota_only_processes_title_matches(monkeypatch):
     payload = {
         "total": 2,

@@ -145,12 +145,20 @@ def _workday_detail(job_url):
     return {}
 
 
-def fetch_workday_board_jobs(api_url, base_url, roles, days=7, page_limit=20):
+def fetch_workday_board_jobs(
+    api_url, base_url, roles, days=7, page_limit=20, applied_facets=None
+):
     """Jobs from a Workday CXS board, grouped by role.
 
     Workday's search result carries a relative ``postedOn`` label. Postings
     already older than the window are dropped before their detail page is
-    fetched; postings without a label fall back to the detail date.
+    fetched; postings without a label fall back to the detail date. Detail
+    pages are cached by job id, so a posting that matches several role searches
+    is downloaded once.
+
+    ``applied_facets`` is passed through verbatim for boards that need a
+    country/location facet (for example the US country id used by several
+    tenants). It defaults to no facets, which is what most boards expect.
     """
     role_jobs = {}
     details = {}
@@ -159,7 +167,7 @@ def fetch_workday_board_jobs(api_url, base_url, roles, days=7, page_limit=20):
             response = requests.post(
                 api_url,
                 json={
-                    "appliedFacets": {},
+                    "appliedFacets": applied_facets or {},
                     "searchText": role,
                     "limit": page_limit,
                     "offset": 0,
