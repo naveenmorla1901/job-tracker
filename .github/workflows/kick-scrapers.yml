@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "columbus sample or full hourly-equivalent cycle"
+        description: "columbus sample, full hourly-equivalent cycle, or cleanup only"
         required: true
         default: "columbus"
         type: choice
         options:
           - columbus
           - full
+          - cleanup
       scraper:
         description: "Single scraper module to run (overrides mode; empty = mode)"
         required: false
@@ -43,6 +44,13 @@ jobs:
           pkill -f "scraper_kick_runner.py" || true
           pkill -f "scripts/run_scraper_cycle.py" || true
           pkill -f "scripts/run_one_scraper.py" || true
+          # Workers orphaned by an earlier cycle outlive their parent and are
+          # invisible to the cycle lock; drop them before starting anything.
+          bash scripts/cleanup_scraper_cycles.sh
+          if [ "$MODE" = "cleanup" ]; then
+            echo "cleanup only; no scrapers started"
+            exit 0
+          fi
           sleep 2
 
           if [ -n "$SCRAPER" ]; then
