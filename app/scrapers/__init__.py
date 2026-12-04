@@ -4,6 +4,7 @@ import os
 import inspect
 import logging
 import sys
+import time
 from functools import wraps
 
 # Get environment
@@ -23,17 +24,55 @@ logger = logging.getLogger("app.scrapers")
 #     ("Posted 30+ Days Ago"), answering with a stand-in page whose JSON-LD
 #     datePosted carries that age, so the scraper drops the job exactly as it would
 #     with the real page (all Workday scrapers read datePosted from JSON-LD);
-#   * holds one of a few cross-process slots per Workday request (set_workday_slots).
+#   * holds one of a few cross-process slots per Workday request (set_workday_slots);
+#   * paces the whole pool to a shared requests-per-second budget
+#     (set_workday_budget), because the per-IP limit is about burst rate, not
+#     just concurrency: two in-flight requests still hammer Workday fast enough
+#     to trip 429s for every tenant.
 _WORKDAY_HOSTS = ("myworkdayjobs.com", "myworkdaysite.com")
 _POSTED_RE = None
 _run_state = {"active": False, "days": None, "pages": {}, "posted": {}}
 _workday_slots = None
+_workday_rate = 0.0
+_workday_next = None
+_workday_lock = None
+
+
+def set_workday_budget(semaphore, requests_per_second=0.0, next_time=None, lock=None):
+    """Pool initializer: cap concurrency and pace Workday requests across workers.
+
+    ``requests_per_second`` is shared by every worker through ``next_time`` and
+    ``lock`` (both created by the parent process). A value <= 0 disables pacing,
+    which keeps standalone ``verify_scraper.py`` runs and tests unchanged.
+    """
+    global _workday_slots, _workday_rate, _workday_next, _workday_lock
+    _workday_slots = semaphore
+    _workday_rate = max(0.0, float(requests_per_second or 0.0))
+    _workday_next = next_time
+    _workday_lock = lock
 
 
 def set_workday_slots(semaphore):
-    """Pool initializer: share one semaphore that caps concurrent Workday requests."""
-    global _workday_slots
-    _workday_slots = semaphore
+    """Backward-compatible alias for callers that only cap concurrency."""
+    set_workday_budget(semaphore)
+
+
+def _wait_for_workday_slot():
+    """Reserve the next Workday request time and sleep until it is due."""
+    if _workday_rate <= 0 or _workday_next is None:
+        return
+    now = time.monotonic()
+    if _workday_lock is not None:
+        _workday_lock.acquire()
+    try:
+        scheduled = max(now, _workday_next.value)
+        _workday_next.value = scheduled + (1.0 / _workday_rate)
+    finally:
+        if _workday_lock is not None:
+            _workday_lock.release()
+    delay = scheduled - time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
 
 
 def begin_scraper_run(days_back):
@@ -137,6 +176,8 @@ def _install_http_retries():
                 if age is not None and _run_state["days"] is not None and age > _run_state["days"] + 1:
                     return stand_in_page(request, age)
 
+            if workday:
+                _wait_for_workday_slot()
             slots = _workday_slots if workday else None
             if slots is not None:
                 slots.acquire()

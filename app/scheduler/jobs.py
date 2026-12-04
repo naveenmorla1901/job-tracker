@@ -26,7 +26,7 @@ from app.db.database import get_db
 from app.db.models import ScraperRun, Job
 from app.db.crud import upsert_jobs, mark_inactive_jobs
 from app.job_window import filter_jobs_to_window
-from app.scrapers import get_all_scrapers, begin_scraper_run, end_scraper_run, set_workday_slots
+from app.scrapers import get_all_scrapers, begin_scraper_run, end_scraper_run, set_workday_budget
 
 logger = logging.getLogger(__name__)
 
@@ -1110,9 +1110,10 @@ def run_all_scrapers(days_back=7):
     different company's site, so parallelism doesn't raise per-site load.
     SCRAPER_WORKERS sets the pool size (default 6, about 75 MB each; mostly
     network-bound). Workday rate-limits by client IP across all tenants, so
-    every worker shares one budget of WORKDAY_MAX_CONCURRENCY (default 2)
-    in-flight Workday requests. Workers are recycled periodically so a slow
-    memory leak in one scraper cannot take down the whole pool.
+    every worker shares one budget: WORKDAY_MAX_CONCURRENCY (default 2)
+    in-flight requests and WORKDAY_REQUESTS_PER_SECOND (default 1.5) pacing.
+    Workers are recycled periodically so a slow memory leak in one scraper
+    cannot take down the whole pool.
 
     Futures are kept to at most ``workers`` in flight. Submitting all ~400
     scrapers up front meant one OOM/killed worker (BrokenProcessPool) marked
@@ -1148,7 +1149,13 @@ def _run_scraper_cycle(days_back=7):
     total = len(pending)
     workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
     workday_limit = max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2")))
-    logger.info(f"Running {total} scrapers with {workers} workers...")
+    workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "1.5")))
+    logger.info(
+        "Running %s scrapers with %s workers, Workday budget %s/s...",
+        total,
+        workers,
+        workday_rate or "unlimited",
+    )
 
     # spawn, not fork: the API process has live threads and DB connections
     context = multiprocessing.get_context("spawn")
@@ -1157,14 +1164,21 @@ def _run_scraper_cycle(days_back=7):
 
     while pending:
         workday_slots = context.BoundedSemaphore(workday_limit)
+        workday_next = context.Value("d", 0.0, lock=False)
+        workday_lock = context.Lock()
         in_flight = {}
         try:
             # max_tasks_per_child needs Python 3.11+; the OCI host is still 3.8.
             pool_kwargs = dict(
                 max_workers=workers,
                 mp_context=context,
-                initializer=set_workday_slots,
-                initargs=(workday_slots,),
+                initializer=set_workday_budget,
+                initargs=(
+                    workday_slots,
+                    workday_rate,
+                    workday_next,
+                    workday_lock,
+                ),
             )
             if sys.version_info >= (3, 11):
                 pool_kwargs["max_tasks_per_child"] = 8
