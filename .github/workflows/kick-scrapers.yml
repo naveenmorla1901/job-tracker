@@ -40,6 +40,13 @@ jobs:
           ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 "MODE='$MODE' SCRAPER='$SCRAPER' bash -s" <<'EOF'
           set -e
           cd /home/ubuntu/job-tracker
+          # Single-scraper kicks do not inherit the systemd unit's environment,
+          # so load the optional Workday egress proxy here as well.
+          if [ -f "$HOME/.job_tracker/workday_proxy.env" ]; then
+            set -a
+            . "$HOME/.job_tracker/workday_proxy.env"
+            set +a
+          fi
           curl -sf http://localhost:8001/api/health >/dev/null
           pkill -f "scraper_kick_runner.py" || true
           pkill -f "scripts/run_scraper_cycle.py" || true

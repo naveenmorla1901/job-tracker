@@ -43,6 +43,21 @@ jobs:
       run: |
         ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 "echo SSH connection successful"
       
+    - name: Configure Workday proxy
+      env:
+        WORKDAY_PROXY_URL: ${{ secrets.WORKDAY_PROXY_URL }}
+      run: |
+        # Written over SSH stdin so the credential never appears in a command
+        # line, shell history, or the workflow log.
+        if [ -n "$WORKDAY_PROXY_URL" ]; then
+          printf 'WORKDAY_PROXY_URL=%s\n' "$WORKDAY_PROXY_URL" | \
+            ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 \
+              'umask 077 && mkdir -p ~/.job_tracker && cat > ~/.job_tracker/workday_proxy.env'
+          echo "Workday proxy env written"
+        else
+          echo "WORKDAY_PROXY_URL secret not set; leaving proxy config untouched"
+        fi
+
     - name: Deploy to Oracle Cloud
       if: success()
       run: |

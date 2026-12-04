@@ -41,6 +41,15 @@ _workday_lock = None
 # cooldown so one throttled board cannot stall the whole cycle.
 _WORKDAY_429_COOLDOWN = float(os.getenv("WORKDAY_429_COOLDOWN_SECONDS", "900"))
 _workday_blocked_until = {}
+# Workday throttles datacenter egress ranges. When a non-datacenter proxy is
+# configured, Workday requests go through it and every other host stays direct.
+_WORKDAY_PROXY = os.getenv("WORKDAY_PROXY_URL", "").strip()
+
+
+def set_workday_proxy(url):
+    """Override the Workday-only proxy (tests or a runtime config reload)."""
+    global _WORKDAY_PROXY
+    _WORKDAY_PROXY = (url or "").strip()
 
 
 def _workday_is_blocked(host):
@@ -206,8 +215,14 @@ def _install_http_retries():
             slots = _workday_slots if workday else None
             if slots is not None:
                 slots.acquire()
+            send_kwargs = dict(kwargs)
+            if workday and _WORKDAY_PROXY:
+                send_kwargs["proxies"] = {
+                    "http": _WORKDAY_PROXY,
+                    "https": _WORKDAY_PROXY,
+                }
             try:
-                response = super().send(request, **kwargs)
+                response = super().send(request, **send_kwargs)
             finally:
                 if slots is not None:
                     slots.release()

@@ -1,5 +1,6 @@
 """Tests for the shared Workday request pacing budget."""
 import pytest
+import requests
 
 import app.scrapers as scrapers
 
@@ -7,8 +8,10 @@ import app.scrapers as scrapers
 @pytest.fixture(autouse=True)
 def _reset_budget():
     scrapers._workday_blocked_until.clear()
+    scrapers.set_workday_proxy("")
     yield
     scrapers.set_workday_budget(None)
+    scrapers.set_workday_proxy("")
     scrapers._workday_blocked_until.clear()
 
 
@@ -72,6 +75,37 @@ def test_rate_limit_blocks_host_for_cooldown(monkeypatch):
 
     now[0] += scrapers._WORKDAY_429_COOLDOWN + 1
     assert not scrapers._workday_is_blocked(host)
+
+
+class _FakeResponse:
+    status_code = 200
+    content = b""
+
+
+def test_workday_proxy_only_applies_to_workday_hosts(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append((request.url, kwargs.get("proxies")))
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.set_workday_proxy("http://user:pass@proxy.example:8080")
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    adapter.send(
+        requests.Request(
+            "GET",
+            "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/EXT/jobs",
+        ).prepare()
+    )
+    adapter.send(requests.Request("GET", "https://example.com/jobs").prepare())
+
+    assert calls[0][1] == {
+        "http": "http://user:pass@proxy.example:8080",
+        "https": "http://user:pass@proxy.example:8080",
+    }
+    assert calls[1][1] is None
 
 
 def test_set_workday_slots_is_concurrency_only():
