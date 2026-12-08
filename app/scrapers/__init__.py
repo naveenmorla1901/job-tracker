@@ -41,15 +41,60 @@ _workday_lock = None
 # cooldown so one throttled board cannot stall the whole cycle.
 _WORKDAY_429_COOLDOWN = float(os.getenv("WORKDAY_429_COOLDOWN_SECONDS", "900"))
 _workday_blocked_until = {}
-# Workday throttles datacenter egress ranges. When a non-datacenter proxy is
-# configured, Workday requests go through it and every other host stays direct.
-_WORKDAY_PROXY = os.getenv("WORKDAY_PROXY_URL", "").strip()
+# Workday throttles datacenter egress ranges and limits each client IP
+# separately. With a pool of proxies, Workday requests rotate across them
+# round-robin so one IP's budget does not gate the whole cycle; every other
+# host stays direct.
+def _parse_workday_proxies(value):
+    """Split a comma/newline separated proxy list, keeping order."""
+    proxies = []
+    for chunk in (value or "").replace(",", "\n").splitlines():
+        chunk = chunk.strip()
+        if chunk:
+            proxies.append(chunk)
+    return proxies
 
 
-def set_workday_proxy(url):
-    """Override the Workday-only proxy (tests or a runtime config reload)."""
-    global _WORKDAY_PROXY
-    _WORKDAY_PROXY = (url or "").strip()
+_WORKDAY_PROXIES = _parse_workday_proxies(
+    os.getenv("WORKDAY_PROXY_URLS") or os.getenv("WORKDAY_PROXY_URL", "")
+)
+_WORKDAY_PROXY_COOLDOWN = float(
+    os.getenv("WORKDAY_PROXY_COOLDOWN_SECONDS", "300")
+)
+_workday_proxy_blocked_until = {}
+_workday_proxy_index = 0
+
+
+def set_workday_proxy(value):
+    """Set the Workday proxy pool (single URL or comma/newline list)."""
+    global _WORKDAY_PROXIES, _workday_proxy_index
+    _WORKDAY_PROXIES = _parse_workday_proxies(value)
+    _workday_proxy_index = 0
+    _workday_proxy_blocked_until.clear()
+
+
+def _workday_proxy_is_blocked(proxy):
+    return _workday_proxy_blocked_until.get(proxy, 0.0) > time.monotonic()
+
+
+def _next_workday_proxy():
+    """Round-robin to the next proxy that is not cooling down."""
+    global _workday_proxy_index
+    total = len(_WORKDAY_PROXIES)
+    if not total:
+        return None
+    for _ in range(total):
+        proxy = _WORKDAY_PROXIES[_workday_proxy_index % total]
+        _workday_proxy_index += 1
+        if not _workday_proxy_is_blocked(proxy):
+            return proxy
+    return None
+
+
+def _note_workday_proxy_rate_limit(proxy):
+    _workday_proxy_blocked_until[proxy] = (
+        time.monotonic() + _WORKDAY_PROXY_COOLDOWN
+    )
 
 
 def _workday_is_blocked(host):
@@ -153,13 +198,20 @@ def _install_http_retries():
     if getattr(requests.Session, "_scraper_retries_installed", False):
         return
 
+    # With a proxy pool, a 429 means "this IP is done", not "retry the same IP":
+    # the adapter cools that proxy and the next request rotates to another one.
+    # Retrying the same proxy here would just burn its budget again.
+    retry_statuses = (500, 502, 503, 504, 520)
+    if len(_WORKDAY_PROXIES) <= 1:
+        retry_statuses = (429,) + retry_statuses
+
     retry = Retry(
         total=4,
         connect=2,
         read=2,
         status=4,
         backoff_factor=2,  # waits 0s, 4s, 8s, 16s between attempts
-        status_forcelist=(429, 500, 502, 503, 504, 520),
+        status_forcelist=retry_statuses,
         allowed_methods=None,  # Workday job searches are read-only POSTs
         respect_retry_after_header=True,
         raise_on_status=False,  # hand the final response back; raise_for_status still reports it
@@ -208,7 +260,13 @@ def _install_http_retries():
                 if age is not None and _run_state["days"] is not None and age > _run_state["days"] + 1:
                     return stand_in_page(request, age)
 
-            if workday and _workday_is_blocked(host):
+            pool_mode = workday and len(_WORKDAY_PROXIES) > 1
+            proxy = _next_workday_proxy() if pool_mode else None
+            if pool_mode and proxy is None:
+                # Every proxy is cooling down; skip the request rather than
+                # pile more 429s onto the pool.
+                return cooldown_response(request)
+            if workday and not pool_mode and _workday_is_blocked(host):
                 return cooldown_response(request)
             if workday:
                 _wait_for_workday_slot()
@@ -216,11 +274,9 @@ def _install_http_retries():
             if slots is not None:
                 slots.acquire()
             send_kwargs = dict(kwargs)
-            if workday and _WORKDAY_PROXY:
-                send_kwargs["proxies"] = {
-                    "http": _WORKDAY_PROXY,
-                    "https": _WORKDAY_PROXY,
-                }
+            if workday and _WORKDAY_PROXIES:
+                chosen = proxy or _WORKDAY_PROXIES[0]
+                send_kwargs["proxies"] = {"http": chosen, "https": chosen}
             try:
                 response = super().send(request, **send_kwargs)
             finally:
@@ -228,7 +284,12 @@ def _install_http_retries():
                     slots.release()
 
             if workday and response.status_code == 429:
-                _workday_note_rate_limit(host)
+                if pool_mode and proxy:
+                    # One IP is over budget; cool it and let the next request
+                    # use a different proxy instead of stalling this host.
+                    _note_workday_proxy_rate_limit(proxy)
+                else:
+                    _workday_note_rate_limit(host)
             if workday and in_run and response.status_code == 200:
                 if is_page:
                     response.content  # read the body now so the cached copy keeps it
