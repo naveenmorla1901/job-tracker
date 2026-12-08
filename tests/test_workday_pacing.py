@@ -224,6 +224,29 @@ def test_workday_proxy_cooldown_is_per_proxy(monkeypatch):
     assert not scrapers._workday_proxy_is_blocked("http://p1:1")
 
 
+def test_pool_disables_429_retry_only_for_workday_hosts():
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2")
+    session = requests.Session()
+
+    workday = session.get_adapter(
+        "https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/EXT/jobs"
+    )
+    eightfold = session.get_adapter("https://careers.lamresearch.com/api/pcsx/search")
+
+    # The pool rotates the same request to the next IP itself; a same-IP retry
+    # would only burn that proxy's budget.
+    assert 429 not in workday.max_retries.status_forcelist
+    # Non-Workday boards still rely on the adapter's 429 retry.
+    assert 429 in eightfold.max_retries.status_forcelist
+
+
+def test_workday_keeps_429_retry_without_a_pool():
+    for value in ("", "http://p1:1"):
+        scrapers.set_workday_proxy(value)
+        adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+        assert 429 in adapter.max_retries.status_forcelist
+
+
 def test_set_workday_slots_is_concurrency_only():
     scrapers.set_workday_slots(None)
     assert scrapers._workday_rate == 0.0

@@ -208,23 +208,25 @@ def _install_http_retries():
     if getattr(requests.Session, "_scraper_retries_installed", False):
         return
 
-    # With a proxy pool, a 429 means "this IP is done", not "retry the same IP":
-    # the adapter cools that proxy and the next request rotates to another one.
-    # Retrying the same proxy here would just burn its budget again.
-    retry_statuses = (500, 502, 503, 504, 520)
-    if len(_WORKDAY_PROXIES) <= 1:
-        retry_statuses = (429,) + retry_statuses
-
-    retry = Retry(
+    retry_kwargs = dict(
         total=4,
         connect=2,
         read=2,
         status=4,
         backoff_factor=2,  # waits 0s, 4s, 8s, 16s between attempts
-        status_forcelist=retry_statuses,
         allowed_methods=None,  # Workday job searches are read-only POSTs
         respect_retry_after_header=True,
         raise_on_status=False,  # hand the final response back; raise_for_status still reports it
+    )
+    # Every host keeps the historical 429 retry, including non-Workday boards
+    # that share a CDN. Under a Workday proxy pool a 429 means "this IP is
+    # done": the adapter cools that proxy and the next request rotates to
+    # another one, so retrying the same IP first would just burn its budget.
+    retry = Retry(
+        status_forcelist=(429, 500, 502, 503, 504, 520), **retry_kwargs
+    )
+    pool_retry = Retry(
+        status_forcelist=(500, 502, 503, 504, 520), **retry_kwargs
     )
 
     def stand_in_page(request, age_days):
@@ -323,12 +325,22 @@ def _install_http_retries():
             return response
 
     original_init = requests.Session.__init__
+    original_get_adapter = requests.Session.get_adapter
 
     def init_with_retries(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         self.mount("https://", ScraperAdapter(max_retries=retry))
+        self._workday_pool_adapter = ScraperAdapter(max_retries=pool_retry)
+
+    def get_adapter_with_pool(self, url):
+        """Use the no-429-retry adapter only for pooled Workday requests."""
+        host = urlparse(url).hostname or ""
+        if len(_WORKDAY_PROXIES) > 1 and host.endswith(_WORKDAY_HOSTS):
+            return self._workday_pool_adapter
+        return original_get_adapter(self, url)
 
     requests.Session.__init__ = init_with_retries
+    requests.Session.get_adapter = get_adapter_with_pool
     requests.Session._scraper_retries_installed = True
 
 
