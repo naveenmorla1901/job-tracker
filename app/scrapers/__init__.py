@@ -61,8 +61,18 @@ _WORKDAY_PROXIES = _parse_workday_proxies(
 _WORKDAY_PROXY_COOLDOWN = float(
     os.getenv("WORKDAY_PROXY_COOLDOWN_SECONDS", "300")
 )
+# A 429 means "this IP is over budget", so retry the same request on the next
+# proxy instead of dropping that role search. Two attempts is enough to dodge
+# one hot IP without burning the whole pool if the board itself is throttled.
+_WORKDAY_PROXY_ATTEMPTS = max(
+    1, int(os.getenv("WORKDAY_PROXY_ATTEMPTS", "2"))
+)
 _workday_proxy_blocked_until = {}
-_workday_proxy_index = 0
+# Spawn workers start at different points so six first requests do not all
+# land on the same proxy.
+_workday_proxy_index = (
+    os.getpid() % len(_WORKDAY_PROXIES) if len(_WORKDAY_PROXIES) > 1 else 0
+)
 
 
 def set_workday_proxy(value):
@@ -261,35 +271,42 @@ def _install_http_retries():
                     return stand_in_page(request, age)
 
             pool_mode = workday and len(_WORKDAY_PROXIES) > 1
-            proxy = _next_workday_proxy() if pool_mode else None
-            if pool_mode and proxy is None:
-                # Every proxy is cooling down; skip the request rather than
-                # pile more 429s onto the pool.
-                return cooldown_response(request)
-            if workday and not pool_mode and _workday_is_blocked(host):
-                return cooldown_response(request)
-            if workday:
-                _wait_for_workday_slot()
-            slots = _workday_slots if workday else None
-            if slots is not None:
-                slots.acquire()
-            send_kwargs = dict(kwargs)
-            if workday and _WORKDAY_PROXIES:
-                chosen = proxy or _WORKDAY_PROXIES[0]
-                send_kwargs["proxies"] = {"http": chosen, "https": chosen}
-            try:
-                response = super().send(request, **send_kwargs)
-            finally:
+            attempts = _WORKDAY_PROXY_ATTEMPTS if pool_mode else 1
+            response = None
+            while attempts > 0:
+                attempts -= 1
+                proxy = _next_workday_proxy() if pool_mode else None
+                if pool_mode and proxy is None:
+                    # Every proxy is cooling down; skip the request rather
+                    # than pile more 429s onto the pool.
+                    return cooldown_response(request)
+                if workday and not pool_mode and _workday_is_blocked(host):
+                    return cooldown_response(request)
+                if workday:
+                    _wait_for_workday_slot()
+                slots = _workday_slots if workday else None
                 if slots is not None:
-                    slots.release()
-
-            if workday and response.status_code == 429:
+                    slots.acquire()
+                send_kwargs = dict(kwargs)
+                if workday and _WORKDAY_PROXIES:
+                    chosen = proxy or _WORKDAY_PROXIES[0]
+                    send_kwargs["proxies"] = {"http": chosen, "https": chosen}
+                try:
+                    response = super().send(request, **send_kwargs)
+                finally:
+                    if slots is not None:
+                        slots.release()
+                if not (workday and response.status_code == 429):
+                    break
                 if pool_mode and proxy:
-                    # One IP is over budget; cool it and let the next request
-                    # use a different proxy instead of stalling this host.
+                    # One IP is over budget; cool it and retry the same
+                    # request on another proxy instead of dropping this role.
                     _note_workday_proxy_rate_limit(proxy)
+                    if attempts > 0:
+                        continue
                 else:
                     _workday_note_rate_limit(host)
+                break
             if workday and in_run and response.status_code == 200:
                 if is_page:
                     response.content  # read the body now so the cached copy keeps it

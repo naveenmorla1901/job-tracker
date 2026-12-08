@@ -116,12 +116,14 @@ def test_parse_workday_proxies_splits_commas_and_newlines():
     ) == ["http://a:1", "http://b:2", "http://c:3"]
 
 
-def test_workday_proxy_pool_rotates_and_cools_one_ip(monkeypatch):
+def test_workday_proxy_pool_retries_on_next_ip_after_429(monkeypatch):
     calls = []
 
     def fake_send(self, request, **kwargs):
-        calls.append(kwargs.get("proxies", {}).get("https"))
-        return _FakeResponse(status_code=429 if len(calls) == 1 else 200)
+        chosen = kwargs.get("proxies", {}).get("https")
+        calls.append(chosen)
+        # p1 is hot; every other IP answers.
+        return _FakeResponse(status_code=429 if chosen == "http://p1:1" else 200)
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
     scrapers.set_workday_proxy("http://p1:1,http://p2:2")
@@ -133,13 +135,11 @@ def test_workday_proxy_pool_rotates_and_cools_one_ip(monkeypatch):
     second = adapter.send(
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/b").prepare()
     )
-    third = adapter.send(
-        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/c").prepare()
-    )
 
-    # p1 429s once and is cooled; the next two requests both use p2.
+    # The first request retried on p2 and succeeded; p1 is cooling, so the
+    # second request also uses p2.
     assert calls == ["http://p1:1", "http://p2:2", "http://p2:2"]
-    assert [first.status_code, second.status_code, third.status_code] == [429, 200, 200]
+    assert [first.status_code, second.status_code] == [200, 200]
 
 
 def test_workday_proxy_pool_all_cooling_skips_network(monkeypatch):
@@ -153,22 +153,46 @@ def test_workday_proxy_pool_all_cooling_skips_network(monkeypatch):
     scrapers.set_workday_proxy("http://p1:1,http://p2:2")
     adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
 
-    adapter.send(
+    first = adapter.send(
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
     )
-    adapter.send(
+    second = adapter.send(
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/b").prepare()
     )
-    third = adapter.send(
-        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/c").prepare()
-    )
 
+    # Both attempts for the first request hit the network and cooled the pool;
+    # the next request is skipped locally.
     assert calls == [
         "https://acme.wd1.myworkdayjobs.com/a",
-        "https://acme.wd1.myworkdayjobs.com/b",
+        "https://acme.wd1.myworkdayjobs.com/a",
     ]
-    assert third.status_code == 429
-    assert b"cooling down" in third.content
+    assert first.status_code == 429
+    assert second.status_code == 429
+    assert b"cooling down" in second.content
+
+
+def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(kwargs.get("proxies", {}).get("https"))
+        return _FakeResponse(status_code=429)
+
+    monkeypatch.setattr(scrapers, "_WORKDAY_PROXY_ATTEMPTS", 2)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2,http://p3:3")
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    response = adapter.send(
+        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
+    )
+
+    # A board-level throttle must not burn the entire pool.
+    assert response.status_code == 429
+    assert calls == ["http://p1:1", "http://p2:2"]
+    assert scrapers._workday_proxy_is_blocked("http://p1:1")
+    assert scrapers._workday_proxy_is_blocked("http://p2:2")
+    assert not scrapers._workday_proxy_is_blocked("http://p3:3")
 
 
 def test_workday_proxy_pool_leaves_other_hosts_direct(monkeypatch):
