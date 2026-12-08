@@ -26,7 +26,13 @@ from app.db.database import get_db
 from app.db.models import ScraperRun, Job
 from app.db.crud import upsert_jobs, mark_inactive_jobs
 from app.job_window import filter_jobs_to_window
-from app.scrapers import get_all_scrapers, begin_scraper_run, end_scraper_run, set_workday_budget
+from app.scrapers import (
+    get_all_scrapers,
+    begin_scraper_run,
+    end_scraper_run,
+    set_workday_budget,
+    workday_proxy_count,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1266,18 +1272,31 @@ def check_for_expired_jobs():
     finally:
         db.close()
 
+# The scraper schedule follows the wall clock in the user's timezone (US
+# Eastern), not UTC: 4 AM, 7 AM, 10 AM, and 1 PM on weekdays. APScheduler
+# converts each trigger to UTC and follows EST/EDT automatically.
+SCRAPER_SCHEDULE_TZ = os.getenv("SCRAPER_SCHEDULE_TZ", "America/New_York")
+SCRAPER_SCHEDULE_HOURS = os.getenv("SCRAPER_SCHEDULE_HOURS", "4,7,10,13")
+SCRAPER_SCHEDULE_DAYS = os.getenv("SCRAPER_SCHEDULE_DAYS", "mon-fri")
+
+
 def setup_scheduler():
     """Configure and start the background scheduler"""
     scheduler = BackgroundScheduler(timezone="UTC")
     available_scrapers = get_all_scrapers()
 
-    # Every hour, around the clock: US postings keep landing into the evening,
-    # and the old 9-19 UTC window left them unseen until the next morning.
-    # A cycle takes well under an hour in parallel; if one overruns, the next
+    # Weekday mornings only: postings mostly land during the US workday, so
+    # overnight and weekend cycles re-read the same boards and burn the shared
+    # Workday request budget. A cycle takes ~10-50 min; if one overruns the next
     # trigger is skipped rather than stacked (max_instances=1, coalesce).
     scheduler.add_job(
         run_all_scrapers,
-        CronTrigger(minute=0),
+        CronTrigger(
+            day_of_week=SCRAPER_SCHEDULE_DAYS,
+            hour=SCRAPER_SCHEDULE_HOURS,
+            minute=0,
+            timezone=SCRAPER_SCHEDULE_TZ,
+        ),
         id="run_all_scrapers",
         replace_existing=True,
         max_instances=1,
@@ -1293,6 +1312,13 @@ def setup_scheduler():
     )
 
     scheduler.start()
-    logger.info(f"Scheduler started: {len(available_scrapers)} scrapers, every hour on the hour (UTC)")
+    logger.info(
+        "Scheduler started: %s scrapers, %s at %s %s, %s Workday proxies",
+        len(available_scrapers),
+        SCRAPER_SCHEDULE_DAYS,
+        SCRAPER_SCHEDULE_HOURS,
+        SCRAPER_SCHEDULE_TZ,
+        workday_proxy_count(),
+    )
 
     return scheduler

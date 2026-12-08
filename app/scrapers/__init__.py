@@ -83,6 +83,11 @@ def set_workday_proxy(value):
     _workday_proxy_blocked_until.clear()
 
 
+def workday_proxy_count():
+    """How many Workday egress proxies are configured (0 means direct)."""
+    return len(_WORKDAY_PROXIES)
+
+
 def _workday_proxy_is_blocked(proxy):
     return _workday_proxy_blocked_until.get(proxy, 0.0) > time.monotonic()
 

@@ -45,17 +45,21 @@ jobs:
       
     - name: Configure Workday proxy
       env:
+        WORKDAY_PROXY_URLS: ${{ secrets.WORKDAY_PROXY_URLS }}
         WORKDAY_PROXY_URL: ${{ secrets.WORKDAY_PROXY_URL }}
       run: |
-        # Written over SSH stdin so the credential never appears in a command
-        # line, shell history, or the workflow log.
-        if [ -n "$WORKDAY_PROXY_URL" ]; then
-          printf 'WORKDAY_PROXY_URL=%s\n' "$WORKDAY_PROXY_URL" | \
+        # Accept either name; the plural secret is preferred. Both may hold a
+        # comma-separated pool. Written over SSH stdin so the credential never
+        # appears in a command line, shell history, or the workflow log.
+        proxy_value="${WORKDAY_PROXY_URLS:-$WORKDAY_PROXY_URL}"
+        if [ -n "$proxy_value" ]; then
+          printf 'WORKDAY_PROXY_URLS=%s\n' "$proxy_value" | \
             ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 \
               'umask 077 && mkdir -p ~/.job_tracker && cat > ~/.job_tracker/workday_proxy.env'
-          echo "Workday proxy env written"
+          proxy_count=$(printf '%s' "$proxy_value" | tr ',' '\n' | sed '/^$/d' | wc -l)
+          echo "Workday proxy env written: $proxy_count entries"
         else
-          echo "WORKDAY_PROXY_URL secret not set; leaving proxy config untouched"
+          echo "No Workday proxy secret set; leaving proxy config untouched"
         fi
 
     - name: Deploy to Oracle Cloud

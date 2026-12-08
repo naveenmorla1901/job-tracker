@@ -137,7 +137,7 @@ The command-line interface is in `run.py` and provides commands for:
 
 ### Job Scraping Process
 
-1. Scheduler (`app/scheduler/jobs.py`) triggers scraper runs hourly (7AM-5PM)
+1. Scheduler (`app/scheduler/jobs.py`) triggers scraper runs on weekdays at 4 AM, 7 AM, 10 AM, and 1 PM ET
 2. Scrapers collect job data from 30+ company career sites
 3. CRUD operations (`app/db/crud.py`) store job data in the database
 4. API endpoints (`app/api/endpoints/jobs.py`) make data available to the dashboard
