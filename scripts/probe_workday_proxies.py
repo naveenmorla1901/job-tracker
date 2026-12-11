@@ -28,8 +28,24 @@ CHECKPOINTS = (0, 30, 60, 120, 300)
 
 
 def proxies_from_env():
-    value = os.getenv("WORKDAY_PROXY_URLS") or os.getenv("WORKDAY_PROXY_URL", "")
-    return [chunk.strip() for chunk in value.replace(",", "\n").splitlines() if chunk.strip()]
+    """The same merged, de-duplicated pool the scrapers build at import time."""
+    value = "\n".join(
+        filter(
+            None,
+            (
+                os.getenv("WORKDAY_PROXY_URLS"),
+                os.getenv("WORKDAY_PROXY_URL"),
+            ),
+        )
+    )
+    seen = set()
+    proxies = []
+    for chunk in value.replace(",", "\n").splitlines():
+        chunk = chunk.strip()
+        if chunk and chunk not in seen:
+            seen.add(chunk)
+            proxies.append(chunk)
+    return proxies
 
 
 def probe(proxy):

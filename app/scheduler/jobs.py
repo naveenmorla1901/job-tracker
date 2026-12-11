@@ -1200,7 +1200,8 @@ def run_all_scrapers(days_back=7):
     SCRAPER_WORKERS sets the pool size (default 6, about 75 MB each; mostly
     network-bound). Workday rate-limits by client IP across all tenants, so
     every worker shares one budget: WORKDAY_MAX_CONCURRENCY (default 2)
-    in-flight requests and WORKDAY_REQUESTS_PER_SECOND (default 1.5) pacing.
+    in-flight requests, WORKDAY_REQUESTS_PER_SECOND (default 0.4) pacing, and
+    one shared view of which proxies are cooling down after a 429.
     Workers are recycled periodically so a slow memory leak in one scraper
     cannot take down the whole pool.
 
@@ -1240,7 +1241,10 @@ def _run_scraper_cycle(days_back=7):
     workday_total = sum(1 for name in pending if is_workday_scraper(name))
     workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
     workday_limit = max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2")))
-    workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "1.5")))
+    # The probe measured roughly 2-3 searches per minute on the proxies that
+    # recover quickly, so 1.5/s (90/min) kept the whole pool at 429. Pace at
+    # ~24/min; adaptive per-proxy cooldowns handle the rest.
+    workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "0.4")))
     logger.info(
         "Running %s scrapers (%s Workday, %s role queries each) with %s workers, "
         "Workday budget %s/s...",
@@ -1260,6 +1264,18 @@ def _run_scraper_cycle(days_back=7):
         workday_slots = context.BoundedSemaphore(workday_limit)
         workday_next = context.Value("d", 0.0, lock=False)
         workday_lock = context.Lock()
+        # Shared proxy health: a 429 seen by one worker should park that proxy
+        # for every worker instead of each of them spending a request to learn
+        # the same thing. Counts is [429 strikes..., failure strikes...].
+        proxy_count = workday_proxy_count()
+        proxy_until = (
+            context.Array("d", proxy_count, lock=False) if proxy_count else None
+        )
+        proxy_counts = (
+            context.Array("i", proxy_count * 2, lock=False)
+            if proxy_count
+            else None
+        )
         in_flight = {}
         try:
             # max_tasks_per_child needs Python 3.11+; the OCI host is still 3.8.
@@ -1272,6 +1288,8 @@ def _run_scraper_cycle(days_back=7):
                     workday_rate,
                     workday_next,
                     workday_lock,
+                    proxy_until,
+                    proxy_counts,
                 ),
             )
             if sys.version_info >= (3, 11):

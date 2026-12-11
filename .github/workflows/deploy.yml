@@ -62,7 +62,7 @@ jobs:
           printf 'WORKDAY_PROXY_URLS=%s\n' "$proxy_value" | \
             ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 \
               'umask 077 && mkdir -p ~/.job_tracker && cat > ~/.job_tracker/workday_proxy.env'
-          proxy_count=$(printf '%s' "$proxy_value" | tr ',' '\n' | sed '/^$/d' | wc -l)
+          proxy_count=$(printf '%s\n' "$proxy_value" | tr ',' '\n' | sed '/^$/d' | wc -l)
           echo "Workday proxy env written: $proxy_count entries"
         else
           echo "No Workday proxy secret set; leaving proxy config untouched"

@@ -7,6 +7,7 @@ import app.scrapers as scrapers
 
 @pytest.fixture(autouse=True)
 def _reset_budget():
+    scrapers.set_workday_budget(None)
     scrapers._workday_blocked_until.clear()
     scrapers.set_workday_proxy("")
     scrapers.end_scraper_run()
@@ -144,35 +145,40 @@ def test_workday_proxy_pool_retries_on_next_ip_after_429(monkeypatch):
     assert [first.status_code, second.status_code] == [200, 200]
 
 
-def test_workday_proxy_pool_all_cooling_falls_back_to_direct(monkeypatch):
+def test_workday_proxy_pool_all_cooling_waits_instead_of_direct(monkeypatch):
     calls = []
+    now = [100.0]
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
 
     def fake_send(self, request, **kwargs):
-        calls.append(kwargs.get("proxies"))
-        return _FakeResponse(status_code=429)
+        chosen = (kwargs.get("proxies") or {}).get("https")
+        calls.append(chosen)
+        # Both IPs are hot until the first cooldown expires at t=160.
+        return _FakeResponse(status_code=429 if now[0] < 160 else 200)
 
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scrapers.time, "sleep", fake_sleep)
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
     scrapers.set_workday_proxy("http://p1:1,http://p2:2")
     adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
 
-    first = adapter.send(
+    response = adapter.send(
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
     )
-    second = adapter.send(
-        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/b").prepare()
-    )
 
-    # Both attempts for the first request hit the network and cooled the pool;
-    # the request then tried direct egress once before the host cooled down.
-    assert calls == [
-        {"http": "http://p1:1", "https": "http://p1:1"},
-        {"http": "http://p2:2", "https": "http://p2:2"},
-        None,
-    ]
-    assert first.status_code == 429
-    # The second request is skipped locally because the host itself is cooling.
-    assert second.status_code == 429
-    assert b"cooling down" in second.content
+    # p1 and p2 are parked, then the request waits out the shorter cooldown
+    # and succeeds on p1. Direct egress is never tried: Workday throttles it.
+    assert calls == ["http://p1:1", "http://p2:2", "http://p1:1"]
+    assert None not in calls
+    assert sleeps == [pytest.approx(60.0)]
+    assert response.status_code == 200
+    # A pool 429 is one IP's problem, not the host's: other boards on the same
+    # host must keep using the healthy proxies.
+    assert not scrapers._workday_is_blocked("acme.wd1.myworkdayjobs.com")
 
 
 def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
@@ -191,13 +197,14 @@ def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
     )
 
-    # A board-level throttle must not burn the entire pool; after the two
-    # attempts the request tries direct egress once.
+    # Two different IPs throttled means the board is the problem; report the
+    # 429 without burning the rest of the pool or trying direct egress.
     assert response.status_code == 429
-    assert calls == ["http://p1:1", "http://p2:2", None]
+    assert calls == ["http://p1:1", "http://p2:2"]
     assert scrapers._workday_proxy_is_blocked("http://p1:1")
     assert scrapers._workday_proxy_is_blocked("http://p2:2")
     assert not scrapers._workday_proxy_is_blocked("http://p3:3")
+    assert not scrapers._workday_is_blocked("acme.wd1.myworkdayjobs.com")
 
 
 def test_workday_proxy_auth_failure_disables_pool(monkeypatch):
@@ -282,6 +289,69 @@ def test_workday_proxy_cooldown_is_per_proxy(monkeypatch):
 
     now[0] += scrapers._WORKDAY_PROXY_COOLDOWN + 1
     assert not scrapers._workday_proxy_is_blocked("http://p1:1")
+
+
+def test_workday_proxy_429_backoff_doubles_on_repeat(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    scrapers.set_workday_proxy("http://p1:1")
+
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+    first = scrapers._workday_proxy_blocked_for("http://p1:1") - now[0]
+    scraper_429_cooldown = scrapers._WORKDAY_PROXY_COOLDOWN
+
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+    second = scrapers._workday_proxy_blocked_for("http://p1:1") - now[0]
+
+    assert first == pytest.approx(scraper_429_cooldown)
+    assert second == pytest.approx(min(scraper_429_cooldown * 2, scrapers._WORKDAY_PROXY_COOLDOWN_MAX))
+
+
+def test_workday_proxy_success_resets_backoff(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    scrapers.set_workday_proxy("http://p1:1")
+
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+    scrapers._note_workday_proxy_ok("http://p1:1")
+    now[0] += scrapers._WORKDAY_PROXY_COOLDOWN + 1
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+
+    # After a success the next 429 is treated as the first strike again.
+    cooldown = scrapers._workday_proxy_blocked_for("http://p1:1") - now[0]
+    assert cooldown == pytest.approx(scrapers._WORKDAY_PROXY_COOLDOWN)
+
+
+def test_shared_proxy_state_parks_proxy_for_every_worker(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2")
+    until = [0.0, 0.0]
+    counts = [0, 0, 0, 0]
+    scrapers.set_workday_budget(None, 0.0, None, None, until, counts)
+
+    # This worker has not seen a 429, but another worker already parked p1.
+    until[0] = now[0] + 60
+    counts[0] = 1
+
+    assert scrapers._workday_proxy_is_blocked("http://p1:1")
+    assert not scrapers._workday_proxy_is_blocked("http://p2:2")
+
+
+def test_shared_proxy_cooldown_survives_worker_side_success(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2")
+    until = [0.0, 0.0]
+    counts = [0, 0, 0, 0]
+    scrapers.set_workday_budget(None, 0.0, None, None, until, counts)
+
+    scrapers._note_workday_proxy_rate_limit("http://p1:1")
+
+    assert until[0] > now[0]
+    assert counts[0] == 1
+    assert scrapers._workday_proxy_is_blocked("http://p1:1")
 
 
 def test_pool_disables_429_retry_only_for_workday_hosts():

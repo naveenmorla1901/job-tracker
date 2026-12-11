@@ -17,6 +17,7 @@ if ROOT not in sys.path:
 
 from app.scheduler.jobs import (  # noqa: E402
     fetch_scraper_output,
+    known_jobs_for_scraper,
     record_scraper_result,
     resolve_roles_for_scraper,
 )
@@ -34,7 +35,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     result = fetch_scraper_output(
-        args.scraper, resolve_roles_for_scraper(args.scraper), args.days
+        args.scraper,
+        resolve_roles_for_scraper(args.scraper),
+        args.days,
+        known_jobs=known_jobs_for_scraper(args.scraper),
     )
     jobs = sum(len(value) for value in (result.get("jobs_data") or {}).values())
     errors = result.get("error_lines") or []
