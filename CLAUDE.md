@@ -94,6 +94,7 @@ Four main layers:
 - Run status comes from `classify_run()`: success / partial / empty / failure, based on jobs returned and error lines the scraper printed
 - `COMPANY_NAMES` dict maps module name → display name used when writing to DB
 - Workday boards (`is_workday_scraper()`) search 7 broad role queries (`WORKDAY_ROLE_QUERIES`: Data Scientist, ML Engineer, AI Engineer, AI Researcher, Generative AI, LLM Engineer, MLOps Engineer) instead of the 22-role default; Workday caps each search at 20 hits and throttles hard. Other boards keep their full role lists.
+- Workday detail pages already stored in the DB are served from a local cache (`known_jobs`), so only new postings spend proxy requests; `upsert_job()` preserves an existing description when the cached page carries no body.
 - `app/scrapers/__init__.py` mounts HTTP retries (429/5xx/timeouts) on every https request the scrapers make, plus a default 5s connect / 20s read timeout and proxy rotation for Workday
 - `app/scrapers/ats_boards.py` has shared fetchers for public job-board APIs (Ashby, Greenhouse)
 

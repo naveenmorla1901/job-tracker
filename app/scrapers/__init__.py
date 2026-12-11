@@ -33,7 +33,7 @@ logger = logging.getLogger("app.scrapers")
 #     to trip 429s for every tenant.
 _WORKDAY_HOSTS = ("myworkdayjobs.com", "myworkdaysite.com")
 _POSTED_RE = None
-_run_state = {"active": False, "days": None, "pages": {}, "posted": {}}
+_run_state = {"active": False, "days": None, "pages": {}, "posted": {}, "known": {}}
 _workday_slots = None
 _workday_rate = 0.0
 _workday_next = None
@@ -232,13 +232,21 @@ def _wait_for_workday_slot():
         time.sleep(delay)
 
 
-def begin_scraper_run(days_back):
-    """Start a scraper run: fresh page cache, and skip pages older than days_back."""
-    _run_state.update(active=True, days=days_back, pages={}, posted={})
+def begin_scraper_run(days_back, known_jobs=None):
+    """Start a scraper run: fresh page cache, and skip pages older than days_back.
+
+    ``known_jobs`` maps a Workday job key (see :func:`workday_job_key`) to the
+    detail fields already in the database. The adapter answers those detail
+    requests from the local copy instead of spending a proxy request, which is
+    what keeps a 7-proxy pool usable across 278 Workday boards.
+    """
+    _run_state.update(
+        active=True, days=days_back, pages={}, posted={}, known=known_jobs or {}
+    )
 
 
 def end_scraper_run():
-    _run_state.update(active=False, days=None, pages={}, posted={})
+    _run_state.update(active=False, days=None, pages={}, posted={}, known={})
 
 
 def _posted_age_days(posted_on):
@@ -267,6 +275,11 @@ def _job_key(url):
     return (parsed.hostname, path[index:]) if index >= 0 else None
 
 
+def workday_job_key(url):
+    """Public form of :func:`_job_key` used by the scheduler when loading cached jobs."""
+    return _job_key(url)
+
+
 def _install_http_retries():
     """Retry transient failures for every HTTPS request the scrapers make.
 
@@ -277,6 +290,7 @@ def _install_http_retries():
     dashboard's http://localhost API calls are untouched.
     """
     import copy
+    import html
     import json
     from datetime import datetime, timedelta
 
@@ -329,6 +343,46 @@ def _install_http_retries():
         response.request = request
         return response
 
+    def known_job_page(request, job_key, known):
+        """Answer a detail GET from the database copy instead of the network.
+
+        The search result's relative ``postedOn`` is newer than the stored date
+        when Workday re-posts an old requisition, so take the later of the two
+        just like the real page would report.
+        """
+        posted = known.get("datePosted")
+        age = _run_state["posted"].get(job_key)
+        if age is not None:
+            age_date = (datetime.utcnow() - timedelta(days=age)).strftime("%Y-%m-%d")
+            posted = max(posted, age_date) if posted else age_date
+        if not posted:
+            return None
+        employment_type = html.escape(known.get("employmentType") or "", quote=True)
+        body = (
+            '<html><head><script type="application/ld+json">'
+            + json.dumps(
+                {
+                    "@type": "JobPosting",
+                    "datePosted": posted,
+                    "employmentType": known.get("employmentType") or "",
+                    "description": "",
+                }
+            )
+            + f'</script><meta property="og:article:published_time" content="{posted}">'
+            + '<meta name="description" content="">'
+            + f'<meta name="employmentType" content="{employment_type}">'
+            + f'<meta name="workdayEmploymentType" content="{employment_type}">'
+            + '<meta property="og:description" content=""></head></html>'
+        )
+        response = requests.Response()
+        response.status_code = 200
+        response._content = body.encode("utf-8")
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        response.encoding = "utf-8"
+        response.url = request.url
+        response.request = request
+        return response
+
     def cooldown_response(request):
         response = requests.Response()
         response.status_code = 429
@@ -354,7 +408,13 @@ def _install_http_retries():
                     response = copy.copy(cached)
                     response.request = request
                     return response
-                age = _run_state["posted"].get(_job_key(request.url))
+                job_key = _job_key(request.url)
+                known = _run_state["known"].get(job_key) if job_key else None
+                if known is not None:
+                    response = known_job_page(request, job_key, known)
+                    if response is not None:
+                        return response
+                age = _run_state["posted"].get(job_key)
                 if age is not None and _run_state["days"] is not None and age > _run_state["days"] + 1:
                     return stand_in_page(request, age)
 

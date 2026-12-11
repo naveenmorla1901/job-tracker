@@ -9,10 +9,12 @@ import app.scrapers as scrapers
 def _reset_budget():
     scrapers._workday_blocked_until.clear()
     scrapers.set_workday_proxy("")
+    scrapers.end_scraper_run()
     yield
     scrapers.set_workday_budget(None)
     scrapers.set_workday_proxy("")
     scrapers._workday_blocked_until.clear()
+    scrapers.end_scraper_run()
 
 
 class _FakeValue:
@@ -311,3 +313,59 @@ def test_set_workday_slots_is_concurrency_only():
     assert scrapers._workday_next is None
     scrapers.set_workday_budget(None, 1.5, _FakeValue(0.0), _FakeLock())
     assert scrapers._workday_rate == 1.5
+
+
+def test_known_workday_job_detail_skips_network(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    key = ("acme.wd1.myworkdayjobs.com", "/job/engineer")
+    scrapers.begin_scraper_run(
+        7,
+        {
+            key: {
+                "datePosted": "2026-12-01",
+                "employmentType": "Full time",
+            }
+        },
+    )
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    response = adapter.send(
+        requests.Request(
+            "GET",
+            "https://acme.wd1.myworkdayjobs.com/en-US/EXT/job/engineer",
+        ).prepare()
+    )
+
+    assert calls == []
+    assert response.status_code == 200
+    assert b"2026-12-01" in response.content
+    assert b"Full time" in response.content
+
+
+def test_unknown_workday_job_detail_still_hits_network(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.begin_scraper_run(7, {})
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    adapter.send(
+        requests.Request(
+            "GET",
+            "https://acme.wd1.myworkdayjobs.com/en-US/EXT/job/new-role",
+        ).prepare()
+    )
+
+    assert calls == [
+        "https://acme.wd1.myworkdayjobs.com/en-US/EXT/job/new-role"
+    ]

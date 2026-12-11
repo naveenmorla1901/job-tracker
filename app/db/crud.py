@@ -196,7 +196,11 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
             existing_job.job_url = job_data.get("job_url", existing_job.job_url)
             existing_job.date_posted = date_posted
             existing_job.employment_type = job_data.get("employment_type", existing_job.employment_type)
-            existing_job.description = job_data.get("description", existing_job.description)
+            new_description = job_data.get("description")
+            # Cached Workday detail pages carry no description; keep the copy
+            # already stored instead of replacing it with a placeholder.
+            if new_description and str(new_description).strip().upper() not in ("N/A", "NONE"):
+                existing_job.description = new_description
             existing_job.last_updated = datetime.utcnow()
             existing_job.is_active = True  # Ensure it's marked as active
             existing_job.raw_data = job_data

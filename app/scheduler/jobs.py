@@ -32,6 +32,7 @@ from app.scrapers import (
     end_scraper_run,
     is_workday_scraper,
     set_workday_budget,
+    workday_job_key,
     workday_proxy_count,
 )
 
@@ -940,7 +941,60 @@ def close_stale_runs(db):
     return len(stale)
 
 
-def fetch_scraper_output(scraper_name, roles, days_back=7):
+def _company_for_scraper(scraper_name):
+    return COMPANY_NAMES.get(scraper_name, scraper_name.capitalize())
+
+
+def _load_known_workday_jobs(db, company=None, days_back=8):
+    """Recent active jobs keyed by Workday URL, for detail-page cache hits.
+
+    Workday bills every tenant from a shared host and rate-limits by client IP,
+    so re-downloading a detail page we already have is what exhausts the proxy
+    pool. The adapter turns these entries into synthetic detail pages, leaving
+    proxy requests for searches and genuinely new jobs.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
+    query = db.query(
+        Job.company,
+        Job.job_url,
+        Job.date_posted,
+        Job.employment_type,
+        Job.description,
+    ).filter(
+        Job.is_active.is_(True),
+        Job.date_posted >= cutoff.replace(tzinfo=None),
+    )
+    if company:
+        query = query.filter(Job.company == company)
+    known = {}
+    for row_company, job_url, date_posted, employment_type, description in query:
+        key = workday_job_key(job_url)
+        if not key or not date_posted:
+            continue
+        # A previous 429 may have stored a placeholder; keep retrying those
+        # pages until a real description is saved.
+        if not description or description.strip().upper() in ("N/A", "NONE"):
+            continue
+        known.setdefault(row_company, {})[key] = {
+            "datePosted": date_posted.strftime("%Y-%m-%d"),
+            "employmentType": employment_type or "",
+        }
+    return known
+
+
+def known_jobs_for_scraper(scraper_name):
+    """Cached Workday detail data for one scraper (None for non-Workday boards)."""
+    if not is_workday_scraper(scraper_name):
+        return None
+    db = next(get_db())
+    try:
+        company = _company_for_scraper(scraper_name)
+        return _load_known_workday_jobs(db, company=company).get(company, {})
+    finally:
+        db.close()
+
+
+def fetch_scraper_output(scraper_name, roles, days_back=7, known_jobs=None):
     """Run one scraper and capture its printed errors. No database access.
 
     Runs inside a worker process during a full cycle, so it only returns plain
@@ -951,7 +1005,7 @@ def fetch_scraper_output(scraper_name, roles, days_back=7):
     tee = _TeeStdout(sys.stdout)
     crash = None
     jobs_data = {}
-    begin_scraper_run(days_back)
+    begin_scraper_run(days_back, known_jobs)
     try:
         scraper_module = importlib.import_module(f"app.scrapers.{scraper_name}")
         get_jobs_func = getattr(scraper_module, f"get_{scraper_name}_jobs")
@@ -1055,7 +1109,11 @@ def run_scraper(scraper_name, roles=None, days_back=7):
     """Run a single scraper in this process and record the result."""
     if roles is None:
         roles = resolve_roles_for_scraper(scraper_name)
-    return record_scraper_result(fetch_scraper_output(scraper_name, roles, days_back))
+    return record_scraper_result(
+        fetch_scraper_output(
+            scraper_name, roles, days_back, known_jobs=known_jobs_for_scraper(scraper_name)
+        )
+    )
 
 
 def _log_cycle_summary(total, started):
@@ -1173,6 +1231,7 @@ def _run_scraper_cycle(days_back=7):
         stale = close_stale_runs(db)
         if stale:
             logger.info(f"Marked {stale} stale scraper run(s) as interrupted")
+        known_workday_jobs = _load_known_workday_jobs(db)
     finally:
         db.close()
 
@@ -1219,11 +1278,15 @@ def _run_scraper_cycle(days_back=7):
                 pool_kwargs["max_tasks_per_child"] = 8
             with ProcessPoolExecutor(**pool_kwargs) as pool:
                 def _submit(name):
+                    known = None
+                    if is_workday_scraper(name):
+                        known = known_workday_jobs.get(_company_for_scraper(name), {})
                     return pool.submit(
                         fetch_scraper_output,
                         name,
                         resolve_roles_for_scraper(name),
                         days_back,
+                        known,
                     )
 
                 def _requeue_inflight():
