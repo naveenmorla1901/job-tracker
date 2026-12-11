@@ -10,7 +10,13 @@ them inactive again if they are genuinely gone.
 """
 
 import argparse
+import os
+import sys
 from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 from app.db.database import get_db
 from app.db.models import Job
