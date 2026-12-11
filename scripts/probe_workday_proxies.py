@@ -54,7 +54,7 @@ def probe(proxy):
             TEST_URL,
             json=PAYLOAD,
             headers=HEADERS,
-            proxies={"http": proxy, "https": proxy},
+            proxies={"http": proxy, "https": proxy} if proxy else {},
             timeout=15,
         )
         return str(response.status_code)
@@ -67,6 +67,10 @@ def main():
     if not proxies:
         print("No WORKDAY_PROXY_URLS/WORKDAY_PROXY_URL in the environment")
         return
+
+    # The datacenter IP is the one the pool was added to avoid. Probe it first:
+    # if Workday still answers directly, it is a free extra lane.
+    print("direct: {}".format(probe(None)), flush=True)
 
     print("probing {} proxy(ies)".format(len(proxies)), flush=True)
     pending = list(enumerate(proxies, 1))
