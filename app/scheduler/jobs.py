@@ -1070,8 +1070,14 @@ def record_scraper_result(result):
         active_job_ids = [
             job["job_id"] for role_jobs in jobs_data.values() for job in role_jobs if job.get("job_id")
         ]
+        # A run that printed errors only saw part of the board: a 429 on a role
+        # search, or one failed detail page, says nothing about the jobs it
+        # never fetched. Treating that sample as the whole board deactivated
+        # entire companies during a throttled Workday cycle, so only trust
+        # absence from a clean, complete run.
+        run_complete = not error_lines and not result.get("unavailable")
         expired_count = 0
-        if active_job_ids:
+        if active_job_ids and run_complete:
             expired_count = mark_inactive_jobs(db, company_display_name, active_job_ids)
 
         global_stats["total_jobs_added"] += jobs_added

@@ -14,6 +14,7 @@ on:
           - cleanup
           - probe
           - direct
+          - reactivate
           - diag
       scraper:
         description: "Single scraper module to run (overrides mode; empty = mode)"
@@ -60,6 +61,11 @@ jobs:
           if [ "$MODE" = "direct" ]; then
             # Read-only diagnostic: measure the direct-egress budget.
             ./venv/bin/python -u scripts/probe_workday_direct.py
+            exit 0
+          fi
+          if [ "$MODE" = "reactivate" ]; then
+            # One-time repair for jobs hidden by partially-scraped runs.
+            ./venv/bin/python -u scripts/reactivate_recent_jobs.py --days 8
             exit 0
           fi
           if [ "$MODE" = "diag" ]; then
