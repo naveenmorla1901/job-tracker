@@ -1074,10 +1074,13 @@ def record_scraper_result(result):
         # search, or one failed detail page, says nothing about the jobs it
         # never fetched. Treating that sample as the whole board deactivated
         # entire companies during a throttled Workday cycle, so only trust
-        # absence from a clean, complete run.
+        # absence from a clean, complete run. Workday boards are also searched
+        # with 7 broad role queries rather than their full catalog, so even a
+        # clean run is a sample and absence is never proof a posting closed.
         run_complete = not error_lines and not result.get("unavailable")
+        trust_absence = run_complete and not is_workday_scraper(scraper_name)
         expired_count = 0
-        if active_job_ids and run_complete:
+        if active_job_ids and trust_absence:
             expired_count = mark_inactive_jobs(db, company_display_name, active_job_ids)
 
         global_stats["total_jobs_added"] += jobs_added

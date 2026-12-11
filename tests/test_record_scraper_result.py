@@ -18,11 +18,19 @@ def db(tmp_path):
     session.close()
 
 
-def record(db, monkeypatch, jobs_by_role, error_lines=(), unavailable=None):
+def record(
+    db,
+    monkeypatch,
+    jobs_by_role,
+    scraper_name="abbott",
+    company="Abbott",
+    error_lines=(),
+    unavailable=None,
+):
     monkeypatch.setattr(scheduler_jobs, "get_db", lambda: iter([db]))
     return scheduler_jobs.record_scraper_result(
         {
-            "scraper_name": "abbott",
+            "scraper_name": scraper_name,
             "jobs_data": jobs_by_role,
             "error_lines": list(error_lines),
             "unavailable": unavailable,
@@ -33,11 +41,11 @@ def record(db, monkeypatch, jobs_by_role, error_lines=(), unavailable=None):
     )
 
 
-def job(job_id, title="Engineer"):
+def job(job_id, title="Engineer", company="Abbott"):
     return {
         "job_id": job_id,
         "job_title": title,
-        "job_url": "https://abbott.wd5.myworkdayjobs.com/en-US/abbottcareers/job/{}".format(job_id),
+        "job_url": "https://example.com/{}/{}".format(company, job_id),
         "location": "United States",
         "date_posted": "2026-12-10",
         "employment_type": "Full time",
@@ -45,13 +53,13 @@ def job(job_id, title="Engineer"):
     }
 
 
-def add_existing(db, job_id):
+def add_existing(db, job_id, company="Abbott"):
     db.add(
         Job(
             job_id=job_id,
             job_title="Existing",
-            company="Abbott",
-            job_url="https://abbott.wd5.myworkdayjobs.com/en-US/abbottcareers/job/{}".format(job_id),
+            company=company,
+            job_url="https://example.com/{}/{}".format(company, job_id),
             location="United States",
             date_posted=datetime(2026, 12, 9),
             is_active=True,
@@ -60,11 +68,11 @@ def add_existing(db, job_id):
     db.commit()
 
 
-def active_ids(db):
+def active_ids(db, company="Abbott"):
     db.expire_all()
     return {
         row.job_id
-        for row in db.query(Job).filter(Job.company == "Abbott", Job.is_active.is_(True))
+        for row in db.query(Job).filter(Job.company == company, Job.is_active.is_(True))
     }
 
 
@@ -86,12 +94,28 @@ def test_failed_run_with_no_jobs_changes_nothing(db, monkeypatch):
     assert active_ids(db) == {"OLD"}
 
 
-def test_clean_run_marks_missing_jobs_inactive(db, monkeypatch):
+def test_clean_workday_run_keeps_unseen_jobs_active(db, monkeypatch):
     add_existing(db, "OLD")
 
-    record(db, monkeypatch, {"Data Scientist": [job("NEW")]})
+    # Workday scrapers search 7 broad role queries, not the full board, so a
+    # clean run is still a sample and cannot prove OLD closed.
+    record(db, monkeypatch, {"Data Scientist": [job("NEW")]}, scraper_name="abbott")
 
-    assert active_ids(db) == {"NEW"}
+    assert active_ids(db) == {"OLD", "NEW"}
+
+
+def test_clean_non_workday_run_marks_missing_jobs_inactive(db, monkeypatch):
+    add_existing(db, "OLD", company="Acme")
+
+    record(
+        db,
+        monkeypatch,
+        {"Data Scientist": [job("NEW", company="Acme")]},
+        scraper_name="acme",
+        company="Acme",
+    )
+
+    assert active_ids(db, company="Acme") == {"NEW"}
 
 
 def test_unavailable_board_keeps_stored_jobs(db, monkeypatch):
