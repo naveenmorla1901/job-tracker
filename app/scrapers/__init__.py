@@ -68,6 +68,10 @@ _WORKDAY_PROXY_ATTEMPTS = max(
     1, int(os.getenv("WORKDAY_PROXY_ATTEMPTS", "2"))
 )
 _workday_proxy_blocked_until = {}
+# A 407 means the pool's credentials are rejected, not that one IP is tired.
+# Retrying the remaining proxies would fail the same way, so the whole pool is
+# switched off for the process and requests fall back to direct egress.
+_workday_proxy_disabled = False
 # Spawn workers start at different points so six first requests do not all
 # land on the same proxy.
 _workday_proxy_index = (
@@ -77,10 +81,11 @@ _workday_proxy_index = (
 
 def set_workday_proxy(value):
     """Set the Workday proxy pool (single URL or comma/newline list)."""
-    global _WORKDAY_PROXIES, _workday_proxy_index
+    global _WORKDAY_PROXIES, _workday_proxy_index, _workday_proxy_disabled
     _WORKDAY_PROXIES = _parse_workday_proxies(value)
     _workday_proxy_index = 0
     _workday_proxy_blocked_until.clear()
+    _workday_proxy_disabled = False
 
 
 def workday_proxy_count():
@@ -110,6 +115,32 @@ def _note_workday_proxy_rate_limit(proxy):
     _workday_proxy_blocked_until[proxy] = (
         time.monotonic() + _WORKDAY_PROXY_COOLDOWN
     )
+
+
+def _note_workday_proxy_failure(proxy):
+    """Take a proxy out of rotation after its tunnel fails."""
+    if proxy:
+        _workday_proxy_blocked_until[proxy] = (
+            time.monotonic() + _WORKDAY_PROXY_COOLDOWN
+        )
+
+
+def _is_proxy_auth_failure(exc):
+    """True when the proxy rejected our credentials (HTTP 407)."""
+    text = str(exc)
+    return "407" in text or "Proxy Authentication Required" in text
+
+
+def _disable_workday_proxy(reason):
+    """Stop using the pool for this process; every proxy would fail the same."""
+    global _workday_proxy_disabled
+    if not _workday_proxy_disabled:
+        logger.warning(
+            "Workday proxy pool disabled for this process (%s); "
+            "falling back to direct egress",
+            reason,
+        )
+    _workday_proxy_disabled = True
 
 
 def _workday_is_blocked(host):
@@ -277,17 +308,24 @@ def _install_http_retries():
                 if age is not None and _run_state["days"] is not None and age > _run_state["days"] + 1:
                     return stand_in_page(request, age)
 
-            pool_mode = workday and len(_WORKDAY_PROXIES) > 1
+            pool_mode = (
+                workday
+                and len(_WORKDAY_PROXIES) > 1
+                and not _workday_proxy_disabled
+            )
             attempts = _WORKDAY_PROXY_ATTEMPTS if pool_mode else 1
+            direct_fallback = False
             response = None
-            while attempts > 0:
-                attempts -= 1
-                proxy = _next_workday_proxy() if pool_mode else None
-                if pool_mode and proxy is None:
-                    # Every proxy is cooling down; skip the request rather
-                    # than pile more 429s onto the pool.
-                    return cooldown_response(request)
-                if workday and not pool_mode and _workday_is_blocked(host):
+            while True:
+                use_pool = pool_mode and not direct_fallback and not _workday_proxy_disabled
+                proxy = _next_workday_proxy() if use_pool else None
+                if use_pool and proxy is None:
+                    # Every proxy is cooling down (429 or tunnel failure).
+                    # Answer from direct egress once instead of faking a 429
+                    # that hides the board's real state.
+                    direct_fallback = True
+                    continue
+                if workday and not use_pool and _workday_is_blocked(host):
                     return cooldown_response(request)
                 if workday:
                     _wait_for_workday_slot()
@@ -295,24 +333,45 @@ def _install_http_retries():
                 if slots is not None:
                     slots.acquire()
                 send_kwargs = dict(kwargs)
-                if workday and _WORKDAY_PROXIES:
+                chosen = None
+                if (
+                    workday
+                    and _WORKDAY_PROXIES
+                    and not _workday_proxy_disabled
+                    and not direct_fallback
+                ):
                     chosen = proxy or _WORKDAY_PROXIES[0]
                     send_kwargs["proxies"] = {"http": chosen, "https": chosen}
                 try:
                     response = super().send(request, **send_kwargs)
+                except requests.exceptions.ProxyError as exc:
+                    if chosen is None:
+                        raise
+                    attempts -= 1
+                    if _is_proxy_auth_failure(exc):
+                        # 407: the credentials are bad for every proxy.
+                        _disable_workday_proxy(exc)
+                        direct_fallback = True
+                    else:
+                        _note_workday_proxy_failure(chosen)
+                        if attempts <= 0:
+                            direct_fallback = True
+                    continue
                 finally:
                     if slots is not None:
                         slots.release()
                 if not (workday and response.status_code == 429):
                     break
-                if pool_mode and proxy:
+                if chosen is not None:
                     # One IP is over budget; cool it and retry the same
                     # request on another proxy instead of dropping this role.
-                    _note_workday_proxy_rate_limit(proxy)
-                    if attempts > 0:
+                    _note_workday_proxy_rate_limit(chosen)
+                    attempts -= 1
+                    if attempts > 0 and not _workday_proxy_disabled:
                         continue
-                else:
-                    _workday_note_rate_limit(host)
+                    direct_fallback = True
+                    continue
+                _workday_note_rate_limit(host)
                 break
             if workday and in_run and response.status_code == 200:
                 if is_page:

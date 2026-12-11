@@ -142,11 +142,11 @@ def test_workday_proxy_pool_retries_on_next_ip_after_429(monkeypatch):
     assert [first.status_code, second.status_code] == [200, 200]
 
 
-def test_workday_proxy_pool_all_cooling_skips_network(monkeypatch):
+def test_workday_proxy_pool_all_cooling_falls_back_to_direct(monkeypatch):
     calls = []
 
     def fake_send(self, request, **kwargs):
-        calls.append(request.url)
+        calls.append(kwargs.get("proxies"))
         return _FakeResponse(status_code=429)
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
@@ -161,12 +161,14 @@ def test_workday_proxy_pool_all_cooling_skips_network(monkeypatch):
     )
 
     # Both attempts for the first request hit the network and cooled the pool;
-    # the next request is skipped locally.
+    # the request then tried direct egress once before the host cooled down.
     assert calls == [
-        "https://acme.wd1.myworkdayjobs.com/a",
-        "https://acme.wd1.myworkdayjobs.com/a",
+        {"http": "http://p1:1", "https": "http://p1:1"},
+        {"http": "http://p2:2", "https": "http://p2:2"},
+        None,
     ]
     assert first.status_code == 429
+    # The second request is skipped locally because the host itself is cooling.
     assert second.status_code == 429
     assert b"cooling down" in second.content
 
@@ -187,12 +189,68 @@ def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
     )
 
-    # A board-level throttle must not burn the entire pool.
+    # A board-level throttle must not burn the entire pool; after the two
+    # attempts the request tries direct egress once.
     assert response.status_code == 429
-    assert calls == ["http://p1:1", "http://p2:2"]
+    assert calls == ["http://p1:1", "http://p2:2", None]
     assert scrapers._workday_proxy_is_blocked("http://p1:1")
     assert scrapers._workday_proxy_is_blocked("http://p2:2")
     assert not scrapers._workday_proxy_is_blocked("http://p3:3")
+
+
+def test_workday_proxy_auth_failure_disables_pool(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        chosen = (kwargs.get("proxies") or {}).get("https")
+        calls.append(chosen)
+        if chosen:
+            raise requests.exceptions.ProxyError(
+                "Tunnel connection failed: 407 Proxy Authentication Required"
+            )
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2")
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    first = adapter.send(
+        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
+    )
+    second = adapter.send(
+        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/b").prepare()
+    )
+
+    # 407 is a credential problem shared by the whole pool: stop proxying and
+    # answer from direct egress for the rest of the process.
+    assert calls == ["http://p1:1", None, None]
+    assert [first.status_code, second.status_code] == [200, 200]
+    assert scrapers._workday_proxy_disabled
+    assert scrapers.workday_proxy_count() == 2
+
+
+def test_workday_proxy_tunnel_failure_cools_proxy_and_retries(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        chosen = (kwargs.get("proxies") or {}).get("https")
+        calls.append(chosen)
+        if chosen == "http://p1:1":
+            raise requests.exceptions.ProxyError("Unable to connect to proxy")
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2")
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    response = adapter.send(
+        requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/a").prepare()
+    )
+
+    assert calls == ["http://p1:1", "http://p2:2"]
+    assert response.status_code == 200
+    assert scrapers._workday_proxy_is_blocked("http://p1:1")
+    assert not scrapers._workday_proxy_disabled
 
 
 def test_workday_proxy_pool_leaves_other_hosts_direct(monkeypatch):
