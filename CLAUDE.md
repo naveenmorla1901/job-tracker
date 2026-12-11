@@ -93,7 +93,8 @@ Four main layers:
 - `run_all_scrapers` fans scrapers out to a spawn-based process pool (`SCRAPER_WORKERS`, default 10); each worker runs `fetch_scraper_output(name)` (no DB access) and the parent writes results one at a time with `record_scraper_result()`
 - Run status comes from `classify_run()`: success / partial / empty / failure, based on jobs returned and error lines the scraper printed
 - `COMPANY_NAMES` dict maps module name → display name used when writing to DB
-- `app/scrapers/__init__.py` mounts HTTP retries (429/5xx/timeouts) on every https request the scrapers make
+- Workday boards (`is_workday_scraper()`) search 7 broad role queries (`WORKDAY_ROLE_QUERIES`: Data Scientist, ML Engineer, AI Engineer, AI Researcher, Generative AI, LLM Engineer, MLOps Engineer) instead of the 22-role default; Workday caps each search at 20 hits and throttles hard. Other boards keep their full role lists.
+- `app/scrapers/__init__.py` mounts HTTP retries (429/5xx/timeouts) on every https request the scrapers make, plus a default 5s connect / 20s read timeout and proxy rotation for Workday
 - `app/scrapers/ats_boards.py` has shared fetchers for public job-board APIs (Ashby, Greenhouse)
 
 ### Database (`app/db/`)

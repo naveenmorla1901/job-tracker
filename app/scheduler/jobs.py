@@ -30,6 +30,7 @@ from app.scrapers import (
     get_all_scrapers,
     begin_scraper_run,
     end_scraper_run,
+    is_workday_scraper,
     set_workday_budget,
     workday_proxy_count,
 )
@@ -809,10 +810,34 @@ def _init_scraper_role_maps():
 _DEFAULT_ROLES, _CUSTOM_ROLES = _init_scraper_role_maps()
 
 
+# Workday caps each search at its top 20 results and rate-limits every tenant
+# from shared hosts, so Workday boards get a short list of broad, high-signal
+# queries instead of the 22-role default. Seven searches cut Workday request
+# volume by ~3x while still covering data science, ML, AI, and MLOps titles;
+# splitting AI across four queries recovers results the 20-hit cap would hide.
+WORKDAY_ROLE_QUERIES = [
+    "Data Scientist",
+    "Machine Learning Engineer",
+    "AI Engineer",
+    "AI Researcher",
+    "Generative AI",
+    "LLM Engineer",
+    "MLOps Engineer",
+]
+
+
 def resolve_roles_for_scraper(scraper_name, roles=None):
     """Return the role query list for a scraper (same rules as run_scraper when roles is None)."""
     if roles is not None:
         return roles
+    if is_workday_scraper(scraper_name):
+        # Keep board-specific extras (e.g. xAI's "Model Engineer") without
+        # pulling back the full default list.
+        extras = [
+            role for role in _CUSTOM_ROLES.get(scraper_name, [])
+            if role not in _DEFAULT_ROLES
+        ]
+        return WORKDAY_ROLE_QUERIES + extras
     return _CUSTOM_ROLES.get(scraper_name, _DEFAULT_ROLES)
 
 
@@ -1153,12 +1178,16 @@ def _run_scraper_cycle(days_back=7):
 
     pending = list(get_all_scrapers())
     total = len(pending)
+    workday_total = sum(1 for name in pending if is_workday_scraper(name))
     workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
     workday_limit = max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2")))
     workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "1.5")))
     logger.info(
-        "Running %s scrapers with %s workers, Workday budget %s/s...",
+        "Running %s scrapers (%s Workday, %s role queries each) with %s workers, "
+        "Workday budget %s/s...",
         total,
+        workday_total,
+        len(WORKDAY_ROLE_QUERIES),
         workers,
         workday_rate or "unlimited",
     )

@@ -3,9 +3,11 @@ import importlib
 import os
 import inspect
 import logging
+import re
 import sys
 import time
-from functools import wraps
+from functools import lru_cache, wraps
+from pathlib import Path
 
 # Get environment
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
@@ -18,8 +20,8 @@ logger = logging.getLogger("app.scrapers")
 # Workday serves every tenant from shared hosts (wd1, wd5, ...) and rate-limits by
 # client IP across all of them, so a parallel cycle must budget Workday traffic as
 # a whole. Inside a scheduled scraper run (begin_scraper_run) the adapter below:
-#   * fetches each Workday job page once: the same job comes back for many of the
-#     22 role searches and every scraper re-downloads it just to read datePosted;
+#   * fetches each Workday job page once: the same job comes back for several of
+#     the role searches and every scraper re-downloads it just to read datePosted;
 #   * skips pages the search results already show as older than the run's window
 #     ("Posted 30+ Days Ago"), answering with a stand-in page whose JSON-LD
 #     datePosted carries that age, so the scraper drops the job exactly as it would
@@ -40,6 +42,13 @@ _workday_lock = None
 # the rest of the scraper just keeps the block alive. Skip that host for a
 # cooldown so one throttled board cannot stall the whole cycle.
 _WORKDAY_429_COOLDOWN = float(os.getenv("WORKDAY_429_COOLDOWN_SECONDS", "900"))
+# Scrapers often call requests.get/post without a timeout, so a dead proxy
+# tunnel or a stalled career site can hold a worker for minutes. Apply a sane
+# (connect, read) default at the adapter when the caller did not pass one.
+_HTTP_DEFAULT_TIMEOUT = (
+    float(os.getenv("SCRAPER_HTTP_CONNECT_TIMEOUT_SECONDS", "5")),
+    float(os.getenv("SCRAPER_HTTP_TIMEOUT_SECONDS", "20")),
+)
 _workday_blocked_until = {}
 # Workday throttles datacenter egress ranges and limits each client IP
 # separately. With a pool of proxies, Workday requests rotate across them
@@ -91,6 +100,41 @@ def set_workday_proxy(value):
 def workday_proxy_count():
     """How many Workday egress proxies are configured (0 means direct)."""
     return len(_WORKDAY_PROXIES)
+
+
+_SCRAPERS_DIR = Path(__file__).resolve().parent
+_ALIAS_IMPORT_RE = re.compile(r"from\s+app\.scrapers\.([a-z0-9_]+)\s+import")
+
+
+def _source_targets_workday(scraper_name, seen):
+    """Walk a scraper's source (and one level of aliases) for a Workday host."""
+    if scraper_name in seen:
+        return False
+    seen.add(scraper_name)
+    try:
+        source = (_SCRAPERS_DIR / f"{scraper_name}.py").read_text(
+            encoding="utf-8", errors="ignore"
+        )
+    except OSError:
+        return False
+    if any(host in source for host in _WORKDAY_HOSTS):
+        return True
+    return any(
+        _source_targets_workday(alias, seen)
+        for alias in _ALIAS_IMPORT_RE.findall(source)
+    )
+
+
+@lru_cache(maxsize=None)
+def is_workday_scraper(scraper_name):
+    """True when a scraper module targets a Workday-hosted job board.
+
+    Reads the module source instead of importing it: the scheduler parent
+    process plans a whole cycle and should not import hundreds of scrapers just
+    to pick a role list. Alias modules (``hartfordfinancial`` -> ``hartford``)
+    are followed so they inherit their target's answer.
+    """
+    return _source_targets_workday(scraper_name, set())
 
 
 def _workday_proxy_is_blocked(proxy):
@@ -261,8 +305,12 @@ def _install_http_retries():
     retry = Retry(
         status_forcelist=(429, 500, 502, 503, 504, 520), **retry_kwargs
     )
+    # Pooled Workday requests handle 429 and proxy/timeout failures themselves:
+    # retrying a read timeout on the same proxy just stalls the worker, so let
+    # the adapter see it immediately and rotate to the next proxy.
     pool_retry = Retry(
-        status_forcelist=(500, 502, 503, 504, 520), **retry_kwargs
+        status_forcelist=(500, 502, 503, 504, 520),
+        **dict(retry_kwargs, connect=0, read=0),
     )
 
     def stand_in_page(request, age_days):
@@ -293,6 +341,8 @@ def _install_http_retries():
 
     class ScraperAdapter(HTTPAdapter):
         def send(self, request, **kwargs):
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = _HTTP_DEFAULT_TIMEOUT
             host = urlparse(request.url).hostname or ""
             workday = host.endswith(_WORKDAY_HOSTS)
             in_run = _run_state["active"]
@@ -356,6 +406,16 @@ def _install_http_retries():
                         _note_workday_proxy_failure(chosen)
                         if attempts <= 0:
                             direct_fallback = True
+                    continue
+                except requests.exceptions.Timeout:
+                    # A hung tunnel should not hold a worker until the OS
+                    # gives up; cool this proxy and try the next one.
+                    if chosen is None:
+                        raise
+                    attempts -= 1
+                    _note_workday_proxy_failure(chosen)
+                    if attempts <= 0:
+                        direct_fallback = True
                     continue
                 finally:
                     if slots is not None:
