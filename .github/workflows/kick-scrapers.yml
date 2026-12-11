@@ -12,6 +12,7 @@ on:
           - columbus
           - full
           - cleanup
+          - probe
       scraper:
         description: "Single scraper module to run (overrides mode; empty = mode)"
         required: false
@@ -48,6 +49,12 @@ jobs:
             set +a
           fi
           curl -sf http://localhost:8001/api/health >/dev/null
+          if [ "$MODE" = "probe" ]; then
+            # Read-only diagnostic: measure 429 recovery per proxy without
+            # touching the running service or any scraper process.
+            ./venv/bin/python -u scripts/probe_workday_proxies.py
+            exit 0
+          fi
           pkill -f "scraper_kick_runner.py" || true
           pkill -f "scripts/run_scraper_cycle.py" || true
           pkill -f "scripts/run_one_scraper.py" || true
