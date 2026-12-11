@@ -48,10 +48,16 @@ jobs:
         WORKDAY_PROXY_URLS: ${{ secrets.WORKDAY_PROXY_URLS }}
         WORKDAY_PROXY_URL: ${{ secrets.WORKDAY_PROXY_URL }}
       run: |
-        # Accept either name; the plural secret is preferred. Both may hold a
-        # comma-separated pool. Written over SSH stdin so the credential never
-        # appears in a command line, shell history, or the workflow log.
-        proxy_value="${WORKDAY_PROXY_URLS:-$WORKDAY_PROXY_URL}"
+        # Accept either name: some setups keep part of the pool in each secret,
+        # so merge both, trim whitespace, drop blanks, and de-duplicate before
+        # writing. Written over SSH stdin so the credential never appears in a
+        # command line, shell history, or the workflow log.
+        proxy_value=$(printf '%s\n%s' "$WORKDAY_PROXY_URLS" "$WORKDAY_PROXY_URL" \
+          | tr ',' '\n' \
+          | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+          | sed '/^$/d' \
+          | awk '!seen[$0]++' \
+          | paste -sd, -)
         if [ -n "$proxy_value" ]; then
           printf 'WORKDAY_PROXY_URLS=%s\n' "$proxy_value" | \
             ssh -o StrictHostKeyChecking=no ubuntu@170.9.227.112 \
