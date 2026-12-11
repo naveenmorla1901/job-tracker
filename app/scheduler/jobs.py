@@ -1200,7 +1200,7 @@ def run_all_scrapers(days_back=7):
     SCRAPER_WORKERS sets the pool size (default 6, about 75 MB each; mostly
     network-bound). Workday rate-limits by client IP across all tenants, so
     every worker shares one budget: WORKDAY_MAX_CONCURRENCY (default 2)
-    in-flight requests, WORKDAY_REQUESTS_PER_SECOND (default 0.4) pacing, and
+    in-flight requests, WORKDAY_REQUESTS_PER_SECOND (default 0.3) pacing, and
     one shared view of which proxies are cooling down after a 429.
     Workers are recycled periodically so a slow memory leak in one scraper
     cannot take down the whole pool.
@@ -1243,8 +1243,9 @@ def _run_scraper_cycle(days_back=7):
     workday_limit = max(1, int(os.getenv("WORKDAY_MAX_CONCURRENCY", "2")))
     # The probe measured roughly 2-3 searches per minute on the proxies that
     # recover quickly, so 1.5/s (90/min) kept the whole pool at 429. Pace at
-    # ~24/min; adaptive per-proxy cooldowns handle the rest.
-    workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "0.4")))
+    # ~18/min (one request every 5.5s, each proxy every ~45s); adaptive
+    # per-proxy cooldowns handle the rest.
+    workday_rate = max(0.0, float(os.getenv("WORKDAY_REQUESTS_PER_SECOND", "0.3")))
     logger.info(
         "Running %s scrapers (%s Workday, %s role queries each) with %s workers, "
         "Workday budget %s/s...",
