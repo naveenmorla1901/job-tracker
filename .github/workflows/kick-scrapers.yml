@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "columbus sample, full hourly-equivalent cycle, or cleanup only"
+        description: "columbus sample, full hourly-equivalent cycle, cleanup only, proxy probe, or safe diagnostics"
         required: true
         default: "columbus"
         type: choice
@@ -13,6 +13,7 @@ on:
           - full
           - cleanup
           - probe
+          - diag
       scraper:
         description: "Single scraper module to run (overrides mode; empty = mode)"
         required: false
@@ -53,6 +54,16 @@ jobs:
             # Read-only diagnostic: measure 429 recovery per proxy without
             # touching the running service or any scraper process.
             ./venv/bin/python -u scripts/probe_workday_proxies.py
+            exit 0
+          fi
+          if [ "$MODE" = "diag" ]; then
+            # Read-only: counts and log lines only, never proxy credentials.
+            echo "env file entries: $(sed -n 's/^WORKDAY_PROXY_URLS=//p' "$HOME/.job_tracker/workday_proxy.env" 2>/dev/null | tr ',' '\n' | grep -c . || true)"
+            api_pid=$(systemctl show -p MainPID --value job-tracker-api)
+            echo "api pid: $api_pid"
+            echo "service env entries: $(tr '\0' '\n' < /proc/$api_pid/environ 2>/dev/null | sed -n 's/^WORKDAY_PROXY_URLS=//p' | tr ',' '\n' | grep -c . || true)"
+            echo "service start: $(systemctl show -p ActiveEnterTimestamp --value job-tracker-api)"
+            grep -E "Workday proxies|Workday budget" api.log | tail -3 || true
             exit 0
           fi
           pkill -f "scraper_kick_runner.py" || true
