@@ -223,6 +223,27 @@ def test_failed_alert_is_retried_next_pass(tmp_path):
     }
     _two_pass(tmp_path, routes, Sent(fail=True))
     assert "Acme|11" not in fast_watch.handled_keys(tmp_path / "fast.json")
+    # the alert channel is back: the job goes out on the next pass
+    routes["https://boards-api.greenhouse.io/v1/boards/acme/jobs"] = gh_list((11, "Data Scientist", "Ohio"))
+    sent = Sent()
+    watcher(tmp_path, FakeSession(routes), sent).run_once()
+    assert [m[0] for m in sent.messages] == ["New job: Data Scientist at Acme"]
+    assert "Acme|11" in fast_watch.handled_keys(tmp_path / "fast.json")
+
+
+def test_failed_alert_gives_up_after_three_tries(tmp_path):
+    routes = {
+        "https://boards-api.greenhouse.io/v1/boards/acme/jobs/": gh_detail(""),
+        "https://boards-api.greenhouse.io/v1/boards/acme/jobs": gh_list((11, "Data Scientist", "Ohio")),
+    }
+    _two_pass(tmp_path, routes, Sent(fail=True))
+    routes["https://boards-api.greenhouse.io/v1/boards/acme/jobs"] = gh_list((11, "Data Scientist", "Ohio"))
+    down = Sent(fail=True)
+    for _ in range(3):
+        watcher(tmp_path, FakeSession(routes), down).run_once()
+    sent = Sent()
+    watcher(tmp_path, FakeSession(routes), sent).run_once()
+    assert sent.messages == []
 
 
 # --------------------------------------------------------------------- board failures

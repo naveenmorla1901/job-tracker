@@ -78,6 +78,7 @@ HEADERS = {
 HTTP_TIMEOUT = 25
 SEEN_RETENTION = timedelta(days=60)
 FAST_TAG = "fastjob"
+MAX_ALERT_TRIES = 3
 
 
 # ---------------------------------------------------------------------------
@@ -696,8 +697,18 @@ class FastWatcher:
             if handled_key in state["handled"]:
                 continue
             event = self._handle(board, job, now, summary)
+            entry = state["boards"][board.key]
+            tries = entry.setdefault("alert_tries", {})
             if event.get("alerted"):
                 state["handled"][handled_key] = now.isoformat()
+                tries.pop(job["job_id"], None)
+            elif not self.dry_run:
+                # The alert did not go out: read it as new again next pass, up to MAX_ALERT_TRIES passes.
+                tries[job["job_id"]] = tries.get(job["job_id"], 0) + 1
+                if tries[job["job_id"]] < MAX_ALERT_TRIES:
+                    entry["seen"].pop(job["job_id"], None)
+                else:
+                    tries.pop(job["job_id"], None)
             _append_event(self.config.events_path, {k: v for k, v in event.items() if k != "pack"})
 
         cutoff = (now - SEEN_RETENTION).isoformat()
@@ -776,12 +787,14 @@ class FastWatcher:
                                                       self.config.clay_token, self.config.clay_header)
 
         title, text = format_alert(event, now)
+        # Waiting in New Jobs (added now, or on an earlier try whose alert failed): the PC launcher may start a run.
+        in_queue = event["queue_status"].startswith(("added", "already in New Jobs"))
         alert_job = {
             "job_url": job["job_url"],
             "job_title": job["job_title"],
             "company": board.company,
             "ntfy_tags": "warning" if ruled_out else
-                         f"{FAST_TAG},{'queued' if event['queue_status'].startswith('added') else 'notqueued'}",
+                         f"{FAST_TAG},{'queued' if in_queue else 'notqueued'}",
         }
         if event.get("pack"):
             searches = event["pack"]["searches"]
