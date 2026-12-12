@@ -573,3 +573,20 @@ def test_board_pauses_after_429(tmp_path):
     routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"))
     later.run_once()
     assert "paused_until" not in fast_watch.load_state(tmp_path / "fast.json")["boards"]["greenhouse:acme"]
+
+
+def test_check_setup_pings_connector_and_flags_gaps(tmp_path):
+    session = FakeSession({SHEET: lambda m, u, k: Resp({"ok": True, "queued": 4})
+                           if json.loads(k["data"])["action"] == "ping" else Resp({"ok": False})})
+    cfg = config(tmp_path, SHEET_CONNECTOR_URL=SHEET, SHEET_CONNECTOR_KEY="k")
+    w = FastWatcher(cfg, boards=[GH, WD], sender=Sent(), session=session, now=lambda: NOW)
+    lines = fast_watch.check_setup(cfg, w, session)
+    text = "\n".join(lines)
+    assert "1 greenhouse, 1 workday" in text
+    assert "sheet connector answers; 4 links in New Jobs" in text
+    assert "OUTREACH_NAME" in text and not any(l.startswith("PROBLEM") for l in lines)
+
+    bad = config(tmp_path, JOB_ALERTS_CHANNEL="", SHEET_CONNECTOR_URL=SHEET, SHEET_CONNECTOR_KEY="wrong")
+    session = FakeSession({SHEET: Resp({"ok": False, "error": "bad key"})})
+    lines = fast_watch.check_setup(bad, FastWatcher(bad, boards=[GH], sender=Sent(), session=session), session)
+    assert sum(l.startswith("PROBLEM") for l in lines) == 2

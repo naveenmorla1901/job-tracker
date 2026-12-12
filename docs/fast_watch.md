@@ -33,6 +33,7 @@ it on does not alert the backlog.
 
 ```bash
 python -m app.fast_watch --list-boards        # what it would watch
+python -m app.fast_watch --check              # settings and sheet connector check (read-only, sends nothing)
 python -m app.fast_watch --once --dry-run     # one pass, print alerts, change nothing
 python -m app.fast_watch --once               # one real pass (first one only records)
 python -m app.fast_watch --loop               # the service

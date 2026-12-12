@@ -24,6 +24,7 @@ it on, or adding a board, does not replay the backlog.
 
 Run it:
     python -m app.fast_watch --list-boards
+    python -m app.fast_watch --check
     python -m app.fast_watch --once --dry-run      # one pass, print, send nothing
     python -m app.fast_watch --loop                # the service (job-tracker-fastwatch.service)
 
@@ -833,6 +834,40 @@ class FastWatcher:
             logger.warning("Health-check ping failed: %s", exc)
 
 
+def check_setup(config: FastConfig, watcher: "FastWatcher", session=requests) -> List[str]:
+    """Plain-language checks of the settings; the only network call is the connector's read-only ping."""
+    lines = []
+    by_ats: Dict[str, int] = {}
+    for b in watcher.boards:
+        by_ats[b.ats] = by_ats.get(b.ats, 0) + 1
+    lines.append("OK      boards: " + ", ".join(f"{n} {a}" for a, n in sorted(by_ats.items())))
+    if config.alert.enabled:
+        lines.append(f"OK      alert channel: {config.alert.get('JOB_ALERTS_CHANNEL')}")
+    else:
+        lines.append("PROBLEM no alert channel (set JOB_ALERTS_CHANNEL and NTFY_TOPIC, see docs/job_alerts.md)")
+    if config.sheet_url and config.sheet_key:
+        try:
+            answer = call_connector("ping", {}, config.sheet_url, config.sheet_key, session)
+            lines.append(f"OK      sheet connector answers; {answer.get('queued', '?')} links in New Jobs")
+        except Exception as exc:
+            lines.append(f"PROBLEM sheet connector: {exc}")
+    else:
+        lines.append("NOTE    no SHEET_CONNECTOR_URL/KEY: jobs are alerted but not queued")
+    if not (config.outreach_name and config.outreach_pitch):
+        lines.append("NOTE    OUTREACH_NAME/OUTREACH_PITCH not set: drafts use a generic line and no name")
+    lines.append(f"{'OK' if config.clay_url else 'NOTE':8}Clay webhook {'set' if config.clay_url else 'not set (optional)'}")
+    lines.append(f"{'OK' if config.healthcheck_url else 'NOTE':8}health-check URL "
+                 f"{'set' if config.healthcheck_url else 'not set (optional; the morning summary still works)'}")
+    lines.append(f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
+                 f"{config.timezone}; Workday every {config.workday_every} checks" if config.workday
+                 else f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
+                      f"{config.timezone}; Workday off")
+    state = load_state(config.state_path)
+    lines.append(f"OK      state file {config.state_path}: "
+                 + (f"last check {state['last_pass']}" if state.get("last_pass") else "no checks yet"))
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # CLI / service loop
 # ---------------------------------------------------------------------------
@@ -842,6 +877,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     mode.add_argument("--once", action="store_true", help="one pass now, even outside the hours window")
     mode.add_argument("--loop", action="store_true", help="run every FAST_WATCH_INTERVAL_MINUTES inside the hours window")
     mode.add_argument("--list-boards", action="store_true", help="print the boards that would be watched")
+    mode.add_argument("--check", action="store_true",
+                      help="check the settings and the sheet connector (read-only, sends nothing)")
     parser.add_argument("--dry-run", action="store_true", help="print alerts; send, queue and save nothing")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -849,6 +886,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     config = FastConfig(AlertConfig.load())
     watcher = FastWatcher(config, dry_run=args.dry_run)
 
+    if args.check:
+        lines = check_setup(config, watcher)
+        print("\n".join(lines))
+        return 1 if any(line.startswith("PROBLEM") for line in lines) else 0
     if args.list_boards:
         for board in sorted(watcher.boards, key=lambda b: (b.ats, b.board)):
             print(f"{board.ats:16} {board.board:32} {board.company}")
