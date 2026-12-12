@@ -3,12 +3,13 @@ Statistics endpoints for job tracker API
 """
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
-from datetime import datetime, timedelta
+from sqlalchemy import case, func, desc
+from datetime import datetime, timedelta, timezone
 import logging
 
 from app.db.database import get_db
 from app.db.models import Job, Role, ScraperRun
+from app import scraper_health
 
 logger = logging.getLogger("job_tracker.api.stats")
 
@@ -93,6 +94,13 @@ def get_job_trend(db: Session = Depends(get_db), days: int = 30):
         logger.error(f"Error generating trend data: {str(e)}")
         return {"error": "Failed to generate trend data"}
 
+def _naive(value):
+    """Drop tzinfo so UTC values from Postgres and SQLite compare alike."""
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 @router.get("/scraper-runs")
 def get_scraper_runs(db: Session = Depends(get_db)):
     """Latest run of every registered scraper, plus all-time counts by status.
@@ -113,16 +121,51 @@ def get_scraper_runs(db: Session = Depends(get_db)):
             for run in db.query(ScraperRun).filter(ScraperRun.id.in_(latest_ids)).all()
         }
 
+        # History per scraper: when it last returned jobs and when it first ran,
+        # so an "empty" run can be told apart from a scraper silent for weeks.
+        produced = ScraperRun.status.in_(("success", "partial"))
+        history = {
+            name: (last_jobs, first_run)
+            for name, last_jobs, first_run in db.query(
+                ScraperRun.scraper_name,
+                func.max(case((produced, ScraperRun.end_time), else_=None)),
+                func.min(ScraperRun.start_time),
+            ).group_by(ScraperRun.scraper_name).all()
+        }
+        now = datetime.utcnow()
+        recent = {}
+        for name, status, count in db.query(
+            ScraperRun.scraper_name, ScraperRun.status, func.count(ScraperRun.id)
+        ).filter(
+            ScraperRun.start_time >= scraper_health.recent_window(now)
+        ).group_by(ScraperRun.scraper_name, ScraperRun.status).all():
+            recent.setdefault(name, {})[status] = count
+
+        try:
+            from app.scheduler.jobs import is_workday_scraper
+        except ImportError:  # pragma: no cover - scheduler always importable in the API
+            is_workday_scraper = lambda name: False  # noqa: E731
+
         scrapers = []
         counts = {s: 0 for s in ("success", "partial", "empty", "unavailable", "failure", "interrupted", "running", "never_run")}
         for name in registered:
             run = latest_runs.get(name)
             status = run.status if run else "never_run"
             counts[status] = counts.get(status, 0) + 1
+            last_jobs_at, first_run_at = (_naive(v) for v in history.get(name, (None, None)))
+            health, reason, error_kind = scraper_health.assess(
+                status, run.error_message if run else None, last_jobs_at, first_run_at, now
+            )
             scrapers.append({
                 "scraper_name": name,
                 "company": COMPANY_NAMES.get(name, name),
+                "platform": "workday" if is_workday_scraper(name) else "other",
                 "status": status,
+                "health": health,
+                "reason": reason,
+                "error_kind": error_kind,
+                "last_jobs_at": last_jobs_at.isoformat() if last_jobs_at else None,
+                "recent_runs": recent.get(name, {}),
                 "jobs_added": run.jobs_added if run else 0,
                 "jobs_updated": run.jobs_updated if run else 0,
                 "start_time": run.start_time.isoformat() if run and run.start_time else None,
@@ -147,6 +190,8 @@ def get_scraper_runs(db: Session = Depends(get_db)):
                 "last_run": last_run.isoformat() if last_run else None,
                 "all_time": all_time,
                 "total_all_time": sum(all_time.values()),
+                "health": scraper_health.summarize(scrapers),
+                "server_time": now.isoformat(),
             },
             "scrapers": scrapers,
         }

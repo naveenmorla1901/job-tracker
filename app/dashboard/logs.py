@@ -35,7 +35,7 @@ def display_logs_page():
         "API Logs",
         "Dashboard Logs",
         "System Info",
-        "Scraper Runs",
+        "Scraper Health",
         "Scraper data output",
         "Nginx Logs",
         "Postgres Logs",
@@ -326,15 +326,74 @@ STATUS_LABELS = {
 }
 
 
+HEALTH_ICONS = {
+    "broken": "🔴",
+    "stale": "🟠",
+    "rate_limited": "🟡",
+    "degraded": "🟡",
+    "unavailable": "🛠️",
+    "interrupted": "⏹️",
+    "quiet": "🟢",
+    "working": "🟢",
+    "running": "⏳",
+    "never_run": "⚪",
+}
+
+
+def _health_label(health):
+    from app.scraper_health import HEALTH_LABELS
+    return f"{HEALTH_ICONS.get(health, '')} {HEALTH_LABELS.get(health, health)}".strip()
+
+
+def _age(iso_value, now):
+    """'3h ago' / '12d ago' / 'never' for an ISO timestamp from the API."""
+    from app.scraper_health import describe_age
+    if not iso_value:
+        return "never"
+    try:
+        when = datetime.fromisoformat(iso_value[:26])
+    except ValueError:
+        return iso_value[:16]
+    return describe_age((now - when).total_seconds() / 86400.0)
+
+
+def scraper_rows(scrapers, now):
+    """Flatten the API payload into table rows (also used by tests)."""
+    from app.scraper_health import HEALTH_ORDER, history_line, first_error_line
+    order = {h: i for i, h in enumerate(HEALTH_ORDER)}
+    rows = []
+    for s in scrapers:
+        health = s.get("health") or s.get("status")
+        rows.append({
+            "Company": s.get("company") or s.get("scraper_name"),
+            "Health": _health_label(health),
+            "Why": s.get("reason") or first_error_line(s.get("error_message")),
+            "Last returned jobs": _age(s.get("last_jobs_at"), now),
+            "Last run": f"+{s.get('jobs_added') or 0} new, {s.get('jobs_updated') or 0} updated",
+            "Last 7 days": history_line(s.get("recent_runs") or {}),
+            "Platform": "Workday" if s.get("platform") == "workday" else "Other ATS",
+            "Finished": (s.get("end_time") or "")[:16].replace("T", " "),
+            "Scraper": s.get("scraper_name"),
+            "_health": health,
+            "_kind": s.get("error_kind") or "",
+            "_order": order.get(health, len(order)),
+        })
+    rows.sort(key=lambda r: (r["_order"], r["Company"].lower()))
+    return rows
+
+
 def _display_scraper_runs():
-    """Latest run of every registered scraper, with what each status means."""
-    st.subheader("Scraper Runs (latest run per scraper)")
+    """Scraper health: what needs attention first, then everything else."""
+    st.subheader("Scraper Health")
 
     try:
         import requests
         from dashboard_components.utils import get_api_url
+        from app.scraper_health import (
+            ERROR_KIND_LABELS, HEALTH_HELP, HEALTH_ORDER, NEEDS_ATTENTION, REVIEW,
+        )
 
-        response = requests.get(f"{get_api_url()}/stats/scraper-runs", timeout=30)
+        response = requests.get(f"{get_api_url()}/stats/scraper-runs", timeout=60)
         if response.status_code != 200:
             st.error(f"Error fetching scraper runs data: {response.status_code}")
             return
@@ -344,70 +403,111 @@ def _display_scraper_runs():
             return
 
         summary = data.get("summary", {})
-        counts = summary.get("by_status", {})
-
-        if summary.get("last_run"):
-            st.caption(f"Last scraper finished: {summary['last_run'][:19].replace('T', ' ')} (server time)")
-
-        row1 = st.columns(4)
-        row1[0].metric("Scrapers Registered", summary.get("registered", 0))
-        row1[1].metric("Have Run", summary.get("ran", 0))
-        row1[2].metric("Working", summary.get("working", 0), "success + partial", delta_color="off")
-        row1[3].metric("Working Rate", f"{summary.get('working_rate', 0):.1f}%")
-
-        row2 = st.columns(7)
-        for col, key in zip(row2, ("success", "partial", "empty", "unavailable", "failure", "interrupted", "never_run")):
-            col.metric(STATUS_LABELS[key], counts.get(key, 0))
-
-        with st.expander("What each status means", expanded=False):
-            st.markdown(
-                "- **Success**: returned jobs and printed no errors.\n"
-                "- **Partial**: returned jobs, but some requests errored (e.g. one job page timed out).\n"
-                "- **Empty**: ran cleanly but no postings matched the searched roles in the date window.\n"
-                "- **Unavailable**: the company's ATS is down (maintenance/5xx); it will be retried on the next cycle.\n"
-                "- **Failure**: returned nothing *and* errored, or crashed: blocked, URL changed, API changed.\n"
-                "- **Interrupted**: the process restarted while the scraper was running.\n"
-                "- **Never run**: registered but no run recorded yet (new scrapers wait for the next scheduled cycle)."
-            )
-
         scrapers = data.get("scrapers", [])
         if not scrapers:
             st.info("No scrapers registered.")
             return
+        health = summary.get("health")
+        if not health:
+            st.warning("The API is older than this dashboard; showing raw run statuses.")
+            health = {"by_health": {}, "by_error_kind": {}, "healthy": 0, "needs_attention": 0}
+        by_health = health.get("by_health", {})
 
-        df = pd.DataFrame([
-            {
-                "Company": s["company"],
-                "Scraper": s["scraper_name"],
-                "Status": STATUS_LABELS.get(s["status"], s["status"]),
-                "Added": s["jobs_added"] or 0,
-                "Updated": s["jobs_updated"] or 0,
-                "Finished": (s["end_time"] or "")[:19].replace("T", " "),
-                "Details": (s["error_message"] or "").splitlines()[0] if s["error_message"] else "",
-                "_status": s["status"],
-            }
-            for s in scrapers
-        ])
+        server_now = summary.get("server_time")
+        now = datetime.fromisoformat(server_now[:26]) if server_now else datetime.utcnow()
+        registered = summary.get("registered", len(scrapers))
 
-        options = [STATUS_LABELS[k] for k in STATUS_LABELS if counts.get(k)]
-        default = [STATUS_LABELS[k] for k in ("failure", "partial", "interrupted", "unavailable") if counts.get(k)]
-        chosen = st.multiselect("Show statuses", options, default=default or options)
-        view = df[df["Status"].isin(chosen)] if chosen else df
-        st.dataframe(view.drop(columns=["_status"]), use_container_width=True, hide_index=True)
+        last = summary.get("last_run")
+        st.caption(
+            f"{registered} scrapers · last one finished {_age(last, now)}"
+            + (f" ({last[:16].replace('T', ' ')} UTC)" if last else "")
+        )
 
-        problems = [s for s in scrapers if s["status"] in ("failure", "partial") and s["error_message"]]
+        top = st.columns(4)
+        top[0].metric("Healthy", f"{health.get('healthy', 0)} / {registered}",
+                      help="Working, or quiet (no new matching postings this week).")
+        top[1].metric("Needs attention", health.get("needs_attention", 0),
+                      help="Broken + rate-limited + degraded: failing right now.")
+        top[2].metric("🔴 Broken", by_health.get("broken", 0), help=HEALTH_HELP["broken"])
+        top[3].metric("🟠 Silent 3+ weeks", by_health.get("stale", 0), help=HEALTH_HELP["stale"])
+        second = st.columns(4)
+        second[0].metric("🟡 Rate-limited", by_health.get("rate_limited", 0), help=HEALTH_HELP["rate_limited"])
+        second[1].metric("🟡 Degraded", by_health.get("degraded", 0), help=HEALTH_HELP["degraded"])
+        second[2].metric("🟢 Working", by_health.get("working", 0), help=HEALTH_HELP["working"])
+        second[3].metric("🟢 Quiet", by_health.get("quiet", 0), help=HEALTH_HELP["quiet"])
+
+        rows = scraper_rows(scrapers, now)
+        df = pd.DataFrame(rows)
+
+        # Root causes first: 200 rate-limited Workday boards are one proxy
+        # problem, not 200 bugs.
+        kinds = health.get("by_error_kind") or {}
+        stale_count = by_health.get("stale", 0)
+        if kinds or stale_count:
+            st.markdown("**What's wrong, grouped by cause**")
+            lines = []
+            for kind, count in kinds.items():
+                hit = df[df["_kind"] == kind]
+                platforms = hit["Platform"].value_counts().to_dict()
+                where = ", ".join(f"{n} {p}" for p, n in platforms.items())
+                lines.append(f"- **{ERROR_KIND_LABELS.get(kind, kind)}**: {count} scrapers ({where})")
+            if stale_count:
+                lines.append(f"- **Silent 3+ weeks**: {stale_count} scrapers run cleanly but have found "
+                             "no matching job in weeks; mostly small companies without DS/ML openings")
+            st.markdown("\n".join(lines))
+
+        with st.expander("What each health means", expanded=False):
+            st.markdown("\n".join(
+                f"- **{_health_label(h)}**: {HEALTH_HELP[h]}" for h in HEALTH_ORDER
+            ))
+
+        st.markdown("**Scrapers**")
+        f1, f2, f3 = st.columns([3, 2, 2])
+        present = [h for h in HEALTH_ORDER if by_health.get(h)] or sorted(df["_health"].unique())
+        attention = [h for h in NEEDS_ATTENTION + REVIEW if by_health.get(h)]
+        chosen = f1.multiselect(
+            "Health", present, default=attention or present,
+            format_func=lambda h: f"{_health_label(h)} ({by_health.get(h, 0)})",
+            key="scraper_health_filter",
+        )
+        platform = f2.selectbox("Platform", ["All", "Workday", "Other ATS"], key="scraper_platform")
+        search = f3.text_input("Company or scraper", key="scraper_search")
+
+        view = df
+        if chosen:
+            view = view[view["_health"].isin(chosen)]
+        if platform != "All":
+            view = view[view["Platform"] == platform]
+        if search:
+            needle = search.strip().lower()
+            view = view[view["Company"].str.lower().str.contains(needle, regex=False)
+                        | view["Scraper"].str.lower().str.contains(needle, regex=False)]
+
+        st.caption(f"Showing {len(view)} of {len(df)} scrapers")
+        st.dataframe(
+            view.drop(columns=["_health", "_kind", "_order"]),
+            use_container_width=True, hide_index=True,
+            column_config={"Why": st.column_config.TextColumn(width="large")},
+        )
+        st.download_button(
+            "Download as CSV", view.drop(columns=["_order"]).to_csv(index=False),
+            file_name="scraper_health.csv", mime="text/csv",
+        )
+
+        shown = set(view["Scraper"])
+        problems = [s for s in scrapers if s["scraper_name"] in shown and s.get("error_message")
+                    and (s.get("health") in NEEDS_ATTENTION or s.get("status") == "failure")]
         if problems:
-            with st.expander(f"Error details ({len(problems)})", expanded=False):
+            with st.expander(f"Full error text for the scrapers shown ({len(problems)})", expanded=False):
                 for s in problems:
-                    st.markdown(f"**{s['company']}** (`{s['scraper_name']}`): {STATUS_LABELS[s['status']]}")
+                    st.markdown(f"**{s['company']}** (`{s['scraper_name']}`): {_health_label(s.get('health'))}")
                     st.code(s["error_message"], language="text")
 
         all_time = summary.get("all_time", {})
         if all_time:
             st.caption(
-                f"All-time runs: {summary.get('total_all_time', 0)} ("
-                + ", ".join(f"{k}: {v}" for k, v in sorted(all_time.items()))
-                + "). Runs recorded before this change were labelled 'success' whenever the scraper didn't crash."
+                f"All-time runs: {summary.get('total_all_time', 0):,} ("
+                + ", ".join(f"{k}: {v:,}" for k, v in sorted(all_time.items())) + ")"
             )
 
     except Exception as e:
