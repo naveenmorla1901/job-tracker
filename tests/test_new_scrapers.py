@@ -103,6 +103,65 @@ def test_successfactors_filters_titles_and_dates(monkeypatch):
     assert jobs[0]["date_posted"] == now.strftime("%Y-%m-%d")
 
 
+def test_successfactors_falls_back_to_rss_on_new_search_page(monkeypatch):
+    """Sites on SAP's JS-rendered search page have no results table; use RSS."""
+    from email.utils import format_datetime
+
+    now = datetime.now(timezone.utc)
+    rss = f"""<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0"><channel>
+    <item><title><![CDATA[Data Scientist (Piscataway, NJ, US)]]></title>
+      <description><![CDATA[<p>Build models.</p>]]></description>
+      <pubDate>{format_datetime(now)}</pubDate>
+      <link>https://jobs.example.com/job/Piscataway-Data-Scientist/1427167500/?utm_source=J2WRSS</link></item>
+    <item><title><![CDATA[Accountant (Remote)]]></title>
+      <pubDate>{format_datetime(now)}</pubDate>
+      <link>https://jobs.example.com/job/Accountant/1427167501/</link></item>
+    <item><title>No jobs currently available</title><link>https://jobs.example.com</link></item>
+    </channel></rss>"""
+
+    class _Page:
+        def __init__(self, text):
+            self.text = text
+            self.content = text.encode("utf-8")
+
+        def raise_for_status(self):
+            return None
+
+    urls = []
+
+    def fake_get(url, params=None, **kwargs):
+        urls.append(url)
+        if "/services/rss/job/" in url:
+            return _Page(rss)
+        return _Page("<html><body><div id='app'></div></body></html>")
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+    monkeypatch.setattr(
+        ats_boards, "_successfactors_detail",
+        lambda url: (_ for _ in ()).throw(AssertionError("detail page not needed")),
+    )
+
+    result = ats_boards.fetch_successfactors_jobs(
+        "https://jobs.example.com/search/?q=", ["Data Scientist python SQL"], days=7
+    )
+
+    jobs = result["Data Scientist python SQL"]
+    assert [job["job_title"] for job in jobs] == ["Data Scientist"]
+    assert jobs[0]["job_id"] == "1427167500"
+    assert jobs[0]["location"] == "Piscataway, NJ, US"
+    assert jobs[0]["job_url"] == "https://jobs.example.com/job/Piscataway-Data-Scientist/1427167500/"
+    assert jobs[0]["description"] == "Build models."
+    assert jobs[0]["date_posted"] == now.strftime("%Y-%m-%d")
+    assert "https://jobs.example.com/services/rss/job/" in urls
+
+
+def test_role_matcher_accepts_member_of_technical_staff():
+    matcher = ats_boards._role_matcher("AI Engineer python SQL")
+    assert matcher("Member of Technical Staff, AI")
+    assert not matcher("Member of Technical Staff, Frontend")
+    assert not matcher("AI Product Manager")
+
+
 def test_talentbrew_filters_titles_and_dates(monkeypatch):
     now = datetime.now(timezone.utc)
     recent = (now - timedelta(days=1)).strftime("%m/%d/%Y")

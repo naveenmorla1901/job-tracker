@@ -52,7 +52,7 @@ _BUSINESS_TITLE_RE = re.compile(
 _TECHNICAL_TITLE_RE = re.compile(
     r"\b(engineer|engineering|developer|scientist|analyst|analytics|architect|"
     r"researcher|research|statistician|programmer|administrator|specialist|"
-    r"consultant|manager|lead|director|head)\b",
+    r"consultant|manager|lead|director|head|technical\s+staff)\b",
     re.I,
 )
 
@@ -535,7 +535,9 @@ def fetch_gem_jobs(board, roles, days=7):
 # Boston Scientific left Workday for SAP SuccessFactors. Its public search page
 # matches a quoted phrase against titles and descriptions; the job page carries
 # the posting date in <meta itemprop="datePosted">. The RSS feed only returns
-# the 20 newest matches and ignores the phrase, so it cannot drive date filtering.
+# the 20 newest matches and some sites ignore the phrase, so it is a fallback:
+# sites on SAP's newer JavaScript-rendered search page (Colgate, BASF, Amway,
+# A.O. Smith, Doosan) serve no results table, only the RSS feed.
 
 _SF_PAGE_SIZE = 25
 _SF_MAX_PAGES = 8
@@ -565,6 +567,47 @@ def _successfactors_list_date(text):
     return _successfactors_date(value)
 
 
+def _successfactors_rss(search_url, phrase):
+    """Candidate jobs from the site's RSS feed (newest 20 matches)."""
+    parts = urlparse(search_url)
+    feed_url = f"{parts.scheme}://{parts.netloc}/services/rss/job/"
+    response = requests.get(
+        feed_url,
+        params={"locale": "en_US", "keywords": f'"{phrase}"'},
+        headers=HTML_HEADERS,
+        timeout=30,
+    )
+    response.raise_for_status()
+    soup = BeautifulSoup(response.content, "xml")
+    candidates = []
+    for item in soup.find_all("item"):
+        link = (item.find("link").get_text(strip=True) if item.find("link") else "")
+        link = link.split("?", 1)[0]  # drop the feed's utm_* tracking query
+        match = _SF_JOB_ID_RE.search(urlparse(link).path)
+        if not match:
+            continue  # placeholder item such as "No jobs currently available"
+        title = item.find("title").get_text(" ", strip=True) if item.find("title") else "N/A"
+        location = "N/A"
+        loc_match = re.search(r"\(([^()]*)\)\s*$", title)
+        if loc_match:
+            location = loc_match.group(1)
+            title = title[:loc_match.start()].strip()
+        description = item.find("description")
+        candidates.append({
+            "job_title": title,
+            "job_id": match.group(1),
+            "location": location,
+            "job_url": link,
+            "_posted": _successfactors_date(
+                item.find("pubDate").get_text(strip=True) if item.find("pubDate") else None
+            ),
+            "_description": _clean(
+                BeautifulSoup(description.get_text(), "html.parser").get_text(" ", strip=True)
+            ) if description else "N/A",
+        })
+    return candidates
+
+
 def _successfactors_search(search_url, role):
     """Return candidate job cards for one quoted-phrase search."""
     phrase = _search_phrase(role)
@@ -584,6 +627,12 @@ def _successfactors_search(search_url, role):
             print(f"Error fetching {role} jobs: {exc}")
             break
         soup = BeautifulSoup(response.text, "html.parser")
+        if page == 0 and soup.select_one("table#searchresults") is None:
+            try:
+                return _successfactors_rss(search_url, phrase)
+            except Exception as exc:
+                print(f"Error fetching {role} jobs from RSS: {exc}")
+                return []
         rows = soup.select("table#searchresults tbody tr.data-row")
         for row in rows:
             link = row.select_one("a.jobTitle-link")
@@ -636,6 +685,18 @@ def fetch_successfactors_jobs(search_url, roles, days=7):
 
     jobs = []
     failures = []
+    # RSS items already carry the posting text and date; on the newer SF pages
+    # the job page holds only company boilerplate, so skip its detail fetch.
+    for job in [job for job in matched if "_description" in job]:
+        posted = job.get("_posted")
+        jobs.append({
+            **{k: v for k, v in job.items() if k not in ("_posted", "_description")},
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "N/A",
+            "description": job["_description"],
+            "_posted": posted,
+        })
+    matched = [job for job in matched if "_description" not in job]
     if matched:
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = {
@@ -658,11 +719,12 @@ def fetch_successfactors_jobs(search_url, roles, days=7):
                     })
                     continue
                 posted = detail["posted"] or job.get("_posted")
+                description = detail["description"]
                 jobs.append({
                     **{k: v for k, v in job.items() if k != "_posted"},
                     "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
                     "employment_type": "N/A",
-                    "description": detail["description"],
+                    "description": description,
                     "_posted": posted,
                 })
     if failures:
