@@ -72,6 +72,11 @@ The alert channel and title filters are the same as docs/job_alerts.md
 | `FAST_WATCH_OUTREACH_TAB` | `true` | Write each queued job's drafts to the sheet's Outreach tab (needs connector version 3, job-apply-extension PR 2) |
 | `FAST_WATCH_REPOST_DAYS` | `30` | A new id with the same title and location on the same board within this many days counts as a repost and is skipped |
 | `FAST_WATCH_DAILY_SUMMARY` | `true` | On the first check of each day, one message with yesterday's counts and any failing boards. No message in the morning means the watcher is not running |
+| `FAST_WATCH_WORKDAY` | empty (off) | Workday sites to watch too: scraper names, tenants or company names, comma separated, or `all`. Start with your top 10 to 20 |
+| `FAST_WATCH_WORKDAY_EVERY_PASSES` | `4` | Read Workday sites on every Nth check (every 40 min at the default 10) |
+| `FAST_WATCH_WORKDAY_SEARCH` | `data scientist,machine learning` | Search terms; each costs one request per site per read, newest 20 results each |
+| `FAST_WATCH_WORKDAY_WORKERS` | `2` | Workday sites read at once |
+| `FAST_WATCH_429_PAUSE_MINUTES` | `120` | A board that answers 429 (too many requests) is skipped for this long |
 | `FAST_WATCH_STATE` | `~/.job_tracker/fast_watch_state.json` | Seen jobs, failures, handled keys |
 | `FAST_WATCH_EVENTS` | `~/.job_tracker/fast_watch_events.jsonl` | One line per handled job |
 
@@ -98,3 +103,11 @@ The alert channel and title filters are the same as docs/job_alerts.md
 - **Clay contacts.** With the sheet connector set, only jobs newly added to "New Jobs" go to Clay, which saves credits.
   The payload carries `sheet_match_url`; a Clay HTTP column can post the people it finds back with the connector's
   `contacts` action (see the job-apply-extension README).
+
+## Workday (off by default)
+
+Workday limits each client IP, and the regular cycle already uses proxies to stay under it. The fast lane reads Workday
+directly from the server, so keep it small: name your top companies in `FAST_WATCH_WORKDAY`, leave it at every 4th check,
+and watch the daily summary for failing sites. Any board that answers 429 pauses for two hours. Each read asks
+Workday's search for the newest matches to each term (20 per term), so a new posting that ranks below 20 older matches
+for both terms is missed until the regular cycle finds it.

@@ -64,6 +64,11 @@ ATS_TYPES = ("greenhouse", "ashby", "lever", "smartrecruiters")
 _BOARD_CALL_RE = re.compile(
     r"fetch_(greenhouse|ashby|lever|smartrecruiters)_jobs\(\s*[\"']([^\"']+)[\"']"
 )
+# Workday career sites the regular scrapers read (their CXS job search API).
+_WORKDAY_RE = re.compile(
+    r"https://([A-Za-z0-9.-]+\.myworkdayjobs\.com)/wday/cxs/([^/\"'\s]+)/([^/\"'\s?]+)/jobs"
+)
+WORKDAY_PAGE = 20
 HEADERS = {
     "Accept": "application/json",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -128,6 +133,53 @@ def discover_boards(scrapers_dir: Path = SCRAPERS_DIR,
     return list(boards.values())
 
 
+def discover_workday_boards(scrapers_dir: Path = SCRAPERS_DIR,
+                            company_names: Optional[Dict[str, str]] = None) -> List[Board]:
+    """Workday sites the scrapers read, as Board("workday", "host/tenant/site", company, scraper)."""
+    names = load_company_names() if company_names is None else company_names
+    boards: Dict[str, Board] = {}
+    for path in sorted(Path(scrapers_dir).glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for host, tenant, site in _WORKDAY_RE.findall(text):
+            item = Board("workday", f"{host}/{tenant}/{site}", names.get(path.stem, path.stem.capitalize()), path.stem)
+            boards.setdefault(item.key, item)
+    return list(boards.values())
+
+
+def select_workday_boards(boards: List[Board], wanted: List[str]) -> List[Board]:
+    """Keep the Workday sites named in FAST_WATCH_WORKDAY: scraper names, tenants or company names; "all" keeps all."""
+    if not wanted:
+        return []
+    wanted_l = {w.lower() for w in wanted}
+    if "all" in wanted_l:
+        return list(boards)
+    return [b for b in boards
+            if b.scraper.lower() in wanted_l or b.board.split("/")[1].lower() in wanted_l
+            or b.company.lower() in wanted_l]
+
+
+_POSTED_ON_RE = re.compile(r"posted\s+(today|yesterday|(\d+)\+?\s+days?\s+ago)", re.I)
+
+
+def parse_posted_on(value: Optional[str], now: datetime) -> Optional[datetime]:
+    """Workday's "Posted Today" / "Posted Yesterday" / "Posted 3 Days Ago" / "Posted 30+ Days Ago"."""
+    m = _POSTED_ON_RE.search(value or "")
+    if not m:
+        return None
+    word = m.group(1).lower()
+    if word == "today":
+        return now
+    if word == "yesterday":
+        return now - timedelta(days=1)
+    days = int(m.group(2))
+    return now - timedelta(days=days + (1 if "+" in m.group(0) else 0))
+
+
 def parse_extra_boards(value: str) -> List[Board]:
     """``ats:board[:Company Name]`` entries, comma separated, for boards with no scraper."""
     boards = []
@@ -174,7 +226,27 @@ def _job(job_id, title, location, url, posted, description=None) -> dict:
     }
 
 
-def fetch_board(board: Board, session=requests) -> List[dict]:
+def fetch_board(board: Board, session=requests, workday_search: Iterable[str] = ("data scientist", "machine learning"),
+                now: Optional[datetime] = None) -> List[dict]:
+    if board.ats == "workday":
+        host, tenant, site = board.board.split("/", 2)
+        now = now or datetime.now(timezone.utc)
+        jobs: Dict[str, dict] = {}
+        for query in workday_search:
+            r = session.post(f"https://{host}/wday/cxs/{tenant}/{site}/jobs",
+                             json={"appliedFacets": {}, "limit": WORKDAY_PAGE, "offset": 0, "searchText": query},
+                             headers=dict(HEADERS, **{"Content-Type": "application/json"}), timeout=HTTP_TIMEOUT)
+            r.raise_for_status()
+            for p in r.json().get("jobPostings") or []:
+                path = p.get("externalPath") or ""
+                if not path:
+                    continue
+                job_id = ((p.get("bulletFields") or [None])[0]) or path.rsplit("/", 1)[-1]
+                job = _job(job_id, p.get("title"), p.get("locationsText"), f"https://{host}/en-US/{site}{path}",
+                           parse_posted_on(p.get("postedOn"), now))
+                job["path"] = path
+                jobs.setdefault(str(job_id), job)
+        return list(jobs.values())
     if board.ats == "greenhouse":
         r = session.get(f"https://boards-api.greenhouse.io/v1/boards/{board.board}/jobs",
                         headers=HEADERS, timeout=HTTP_TIMEOUT)
@@ -237,6 +309,11 @@ def fetch_description(board: Board, job: dict, session=requests) -> str:
                         headers=HEADERS, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         return html_to_text(r.json().get("content"))
+    if board.ats == "workday" and job.get("path"):
+        host, tenant, site = board.board.split("/", 2)
+        r = session.get(f"https://{host}/wday/cxs/{tenant}/{site}{job['path']}", headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return html_to_text((r.json().get("jobPostingInfo") or {}).get("jobDescription"))
     if board.ats == "smartrecruiters":
         r = session.get(f"https://api.smartrecruiters.com/v1/companies/{board.board}/postings/{job['job_id']}",
                         headers=HEADERS, timeout=HTTP_TIMEOUT)
@@ -275,6 +352,11 @@ class FastConfig:
         self.note_limit = int(get("OUTREACH_NOTE_LIMIT", str(outreach.DEFAULT_NOTE_LIMIT)))
         self.outreach_tab = get("FAST_WATCH_OUTREACH_TAB", "true").lower() in ("1", "true", "yes")
         self.repost_days = float(get("FAST_WATCH_REPOST_DAYS", "30"))
+        self.workday = _split(get("FAST_WATCH_WORKDAY"))
+        self.workday_every = max(1, int(get("FAST_WATCH_WORKDAY_EVERY_PASSES", "4")))
+        self.workday_search = _split(get("FAST_WATCH_WORKDAY_SEARCH", "data scientist,machine learning"))
+        self.workday_workers = max(1, int(get("FAST_WATCH_WORKDAY_WORKERS", "2")))
+        self.pause_after_429 = timedelta(minutes=float(get("FAST_WATCH_429_PAUSE_MINUTES", "120")))
         self.daily_summary = get("FAST_WATCH_DAILY_SUMMARY", "true").lower() in ("1", "true", "yes")
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
@@ -462,10 +544,11 @@ class FastWatcher:
         self.now = now
         self.dry_run = dry_run
         if boards is None:
-            boards = discover_boards() + config.extra_boards
+            boards = (discover_boards() + config.extra_boards
+                      + select_workday_boards(discover_workday_boards(), config.workday))
         self.boards = [b for b in boards
-                       if b.ats in config.only_ats and b.key not in config.exclude_boards
-                       and b.board not in config.exclude_boards]
+                       if (b.ats in config.only_ats or b.ats == "workday")
+                       and b.key not in config.exclude_boards and b.board not in config.exclude_boards]
         self._sender = sender
 
     # The alert channel is optional for a dry run.
@@ -489,15 +572,41 @@ class FastWatcher:
             logger.error("Fast alert failed: %s", exc)
             return False
 
-    def _fetch_all(self) -> Dict[str, Tuple[Optional[List[dict]], Optional[str]]]:
+    def _due(self, state: dict, now: datetime) -> Tuple[List[Board], List[Board]]:
+        """Boards to read this pass: not paused after a 429; Workday only every Nth pass."""
+        workday_turn = state.get("passes", 0) % self.config.workday_every == 0
+        feeds, workday = [], []
+        for b in self.boards:
+            paused = (state["boards"].get(b.key) or {}).get("paused_until")
+            if paused and paused > now.isoformat():
+                continue
+            if b.ats == "workday":
+                if workday_turn:
+                    workday.append(b)
+            else:
+                feeds.append(b)
+        return feeds, workday
+
+    def _fetch_all(self, state: Optional[dict] = None,
+                   now: Optional[datetime] = None) -> Dict[str, Tuple[Optional[List[dict]], Optional[str]]]:
+        now = now or self.now()
+        feeds, workday = self._due(state or {"boards": {}}, now)
+
         def one(board: Board):
             try:
-                return board.key, (fetch_board(board, self.session), None)
+                return board.key, (fetch_board(board, self.session, self.config.workday_search, now), None)
             except Exception as exc:
                 return board.key, (None, f"{type(exc).__name__}: {exc}"[:200])
 
-        with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
-            return dict(pool.map(one, self.boards))
+        results = {}
+        if feeds:
+            with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+                results.update(pool.map(one, feeds))
+        if workday:
+            # Workday limits each client IP; keep this lane slow so the regular cycle keeps its budget.
+            with ThreadPoolExecutor(max_workers=self.config.workday_workers) as pool:
+                results.update(pool.map(one, workday))
+        return results
 
     def _is_candidate(self, job: dict, now: datetime) -> bool:
         if not job.get("job_id") or not job.get("job_url"):
@@ -513,7 +622,7 @@ class FastWatcher:
     def run_once(self) -> dict:
         now = self.now()
         state = load_state(self.config.state_path)
-        results = self._fetch_all()
+        results = self._fetch_all(state, now)
         summary = {"boards": len(self.boards), "failed": 0, "new": 0, "alerted": 0,
                    "queued": 0, "skipped_no_sponsor": 0, "baselined": 0, "reposts": 0,
                    "outreach_logged": 0, "problems": []}
@@ -527,6 +636,8 @@ class FastWatcher:
                 summary["failed"] += 1
                 entry["fails"] = entry.get("fails", 0) + 1
                 entry["last_error"] = error
+                if "429" in error:
+                    entry["paused_until"] = (now + self.config.pause_after_429).isoformat()
                 if entry["fails"] == self.config.fail_alert_after:
                     summary["problems"].append(f"{board.company} ({key}) failed {entry['fails']} checks in a row: {error}")
                 continue
@@ -534,6 +645,7 @@ class FastWatcher:
                 logger.info("%s recovered after %s failed checks", key, entry["fails"])
             entry["fails"] = 0
             entry.pop("last_error", None)
+            entry.pop("paused_until", None)
             entry["last_ok"] = now.isoformat()
             seen = entry.setdefault("seen", {})
             new = [j for j in jobs if j.get("job_id") and j["job_id"] not in seen]
@@ -589,6 +701,8 @@ class FastWatcher:
         state["handled"] = {k: v for k, v in state["handled"].items() if v >= cutoff}
         for problem in summary["problems"]:
             self._send("Job watcher problem", problem, {"job_url": "", "ntfy_tags": "warning"})
+        state["passes"] = state.get("passes", 0) + 1
+        summary["read"] = len(results)
         self._daily(state, summary, now)
         state["last_pass"] = now.isoformat()
         state["last_summary"] = {k: v for k, v in summary.items() if k != "problems"}
@@ -711,7 +825,7 @@ class FastWatcher:
         if not self.config.healthcheck_url:
             return
         url = self.config.healthcheck_url.rstrip("/")
-        if summary["failed"] and summary["failed"] == summary["boards"]:
+        if summary["failed"] and summary["failed"] == summary.get("read", summary["boards"]):
             url += "/fail"
         try:
             self.session.get(url, timeout=10)

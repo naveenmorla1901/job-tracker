@@ -494,3 +494,82 @@ def test_daily_summary_can_be_turned_off(tmp_path):
     FastWatcher(config(tmp_path, FAST_WATCH_DAILY_SUMMARY="false"), boards=[GH], sender=sent, session=session,
                 now=lambda: NOW + timedelta(days=1)).run_once()
     assert sent.messages == []
+
+
+# --------------------------------------------------------------------- Workday lane (off unless chosen)
+WD = Board("workday", "acme.wd5.myworkdayjobs.com/acme/Careers", "Acme", "acme")
+WD_JOBS = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers/jobs"
+WD_DETAIL = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers/job/"
+
+
+def wd_list(*jobs):
+    def answer(method, url, kwargs):
+        assert method == "POST" and kwargs["json"]["limit"] == fast_watch.WORKDAY_PAGE
+        return Resp({"total": len(jobs), "jobPostings": [
+            {"title": title, "externalPath": f"/job/Austin-TX/{title.replace(' ', '-')}_{rid}",
+             "locationsText": loc, "postedOn": posted, "bulletFields": [rid]}
+            for rid, title, loc, posted in jobs]})
+    return answer
+
+
+def test_workday_discovery_and_selection(tmp_path):
+    (tmp_path / "acme.py").write_text(
+        'url = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/Careers/jobs"\n')
+    (tmp_path / "beta.py").write_text("u='https://beta.wd1.myworkdayjobs.com/wday/cxs/betainc/Ext/jobs'\n")
+    boards = fast_watch.discover_workday_boards(tmp_path, company_names={"beta": "Beta Inc"})
+    assert {b.key for b in boards} == {"workday:acme.wd5.myworkdayjobs.com/acme/Careers",
+                                       "workday:beta.wd1.myworkdayjobs.com/betainc/Ext"}
+    assert fast_watch.select_workday_boards(boards, []) == []
+    assert [b.scraper for b in fast_watch.select_workday_boards(boards, ["betainc"])] == ["beta"]
+    assert [b.scraper for b in fast_watch.select_workday_boards(boards, ["Beta Inc"])] == ["beta"]
+    assert len(fast_watch.select_workday_boards(boards, ["all"])) == 2
+
+
+def test_real_repo_workday_sites_found():
+    assert len(fast_watch.discover_workday_boards()) > 100
+
+
+def test_posted_on_parsing():
+    assert fast_watch.parse_posted_on("Posted Today", NOW) == NOW
+    assert fast_watch.parse_posted_on("Posted Yesterday", NOW) == NOW - timedelta(days=1)
+    assert fast_watch.parse_posted_on("Posted 3 Days Ago", NOW) == NOW - timedelta(days=3)
+    assert fast_watch.parse_posted_on("Posted 30+ Days Ago", NOW) == NOW - timedelta(days=31)
+    assert fast_watch.parse_posted_on("", NOW) is None
+
+
+def test_workday_reads_every_nth_pass_and_alerts_new_posting(tmp_path):
+    routes = {WD_JOBS: wd_list(("R100", "Data Scientist", "Austin, TX", "Posted 5 Days Ago")),
+              WD_DETAIL: Resp({"jobPostingInfo": {"jobDescription": "<p>Sponsorship available.</p>"}})}
+    session = FakeSession(routes)
+    sent = Sent()
+    values = {"FAST_WATCH_WORKDAY_EVERY_PASSES": "2"}
+    w = lambda: watcher(tmp_path, session, sent, boards=(WD,), **values)
+    assert w().run_once()["baselined"] == 1          # pass 0: read, baseline
+    posts = sum(1 for c in session.calls if c[0] == "POST")
+    assert posts == 2                                 # one search per term
+    routes[WD_JOBS] = wd_list(("R100", "Data Scientist", "Austin, TX", "Posted 5 Days Ago"),
+                              ("R200", "Machine Learning Engineer", "Remote, USA", "Posted Today"))
+    assert w().run_once()["read"] == 0                # pass 1: Workday not due
+    summary = w().run_once()                          # pass 2: due again
+    assert summary["read"] == 1 and summary["alerted"] == 1
+    title, text, jobs = sent.messages[0]
+    assert title == "New job: Machine Learning Engineer at Acme"
+    assert jobs[0]["job_url"] == "https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Austin-TX/Machine-Learning-Engineer_R200"
+    assert "posting offers it" in text
+    assert "Acme|R200" in fast_watch.handled_keys(tmp_path / "fast.json")
+
+
+def test_board_pauses_after_429(tmp_path):
+    routes = {GH_LIST: Resp({}, status=429)}
+    session = FakeSession(routes)
+    w = watcher(tmp_path, session, Sent())
+    w.run_once()
+    state = fast_watch.load_state(tmp_path / "fast.json")
+    assert state["boards"]["greenhouse:acme"]["paused_until"] > NOW.isoformat()
+    calls = len(session.calls)
+    assert w.run_once()["read"] == 0 and len(session.calls) == calls
+    later = FastWatcher(config(tmp_path), boards=[GH], sender=Sent(), session=session,
+                        now=lambda: NOW + timedelta(hours=3))
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"))
+    later.run_once()
+    assert "paused_until" not in fast_watch.load_state(tmp_path / "fast.json")["boards"]["greenhouse:acme"]
