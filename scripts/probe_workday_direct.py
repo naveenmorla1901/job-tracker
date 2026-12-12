@@ -10,6 +10,7 @@ and prints the status, so a run of 200s proves direct egress is a usable extra
 lane and a quick 429 proves it is not.
 """
 
+import argparse
 import time
 
 import requests
@@ -26,7 +27,11 @@ INTERVAL = 5.0
 REQUESTS = 12
 
 
-def main():
+def main(argv=None):
+    # Parse args so --help prints usage instead of firing live requests.
+    argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    ).parse_args(argv)
     ok = 0
     for index in range(1, REQUESTS + 1):
         started = time.monotonic()

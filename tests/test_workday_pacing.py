@@ -207,7 +207,46 @@ def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
     assert not scrapers._workday_is_blocked("acme.wd1.myworkdayjobs.com")
 
 
-def test_workday_proxy_auth_failure_disables_pool(monkeypatch):
+def test_workday_proxy_auth_failure_parks_only_that_proxy(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        chosen = (kwargs.get("proxies") or {}).get("https")
+        calls.append(chosen)
+        if chosen == "http://p1:1":
+            raise requests.exceptions.ProxyError(
+                "Tunnel connection failed: 407 Proxy Authentication Required"
+            )
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    scrapers.set_workday_proxy("http://p1:1,http://p2:2,http://p3:3")
+    adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
+
+    responses = [
+        adapter.send(
+            requests.Request("GET", f"https://acme.wd1.myworkdayjobs.com/{n}").prepare()
+        )
+        for n in "abc"
+    ]
+
+    # One stale credential must not push the healthy proxies onto direct
+    # egress, which Workday throttles: park p1 and keep rotating the rest.
+    assert calls == ["http://p1:1", "http://p2:2", "http://p3:3", "http://p2:2"]
+    assert [r.status_code for r in responses] == [200, 200, 200]
+    assert None not in calls
+    assert not scrapers._workday_proxy_disabled
+    assert scrapers._workday_proxy_is_blocked("http://p1:1")
+
+
+def test_workday_proxy_parse_merges_and_dedupes(monkeypatch):
+    assert scrapers._parse_workday_proxies("http://a:1,http://b:2\nhttp://a:1\n") == [
+        "http://a:1",
+        "http://b:2",
+    ]
+
+
+def test_workday_proxy_auth_failure_on_every_proxy_disables_pool(monkeypatch):
     calls = []
 
     def fake_send(self, request, **kwargs):
@@ -230,9 +269,9 @@ def test_workday_proxy_auth_failure_disables_pool(monkeypatch):
         requests.Request("GET", "https://acme.wd1.myworkdayjobs.com/b").prepare()
     )
 
-    # 407 is a credential problem shared by the whole pool: stop proxying and
-    # answer from direct egress for the rest of the process.
-    assert calls == ["http://p1:1", None, None]
+    # Every proxy rejected its credentials: direct egress is the last resort
+    # for the rest of the process.
+    assert calls == ["http://p1:1", "http://p2:2", None, None]
     assert [first.status_code, second.status_code] == [200, 200]
     assert scrapers._workday_proxy_disabled
     assert scrapers.workday_proxy_count() == 2

@@ -25,6 +25,9 @@ from app.db.models import Job
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=8)
+    parser.add_argument(
+        "--dry-run", action="store_true", help="count matching jobs without changing them"
+    )
     args = parser.parse_args(argv)
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
@@ -35,13 +38,16 @@ def main(argv=None):
             Job.date_posted >= cutoff.replace(tzinfo=None),
         )
         count = query.count()
-        query.update({Job.is_active: True}, synchronize_session=False)
-        db.commit()
+        if not args.dry_run:
+            query.update({Job.is_active: True}, synchronize_session=False)
+            db.commit()
     finally:
         db.close()
     print(
-        "reactivated {} job(s) posted since {}".format(
-            count, cutoff.date().isoformat()
+        "{} {} job(s) posted since {}".format(
+            "would reactivate" if args.dry_run else "reactivated",
+            count,
+            cutoff.date().isoformat(),
         )
     )
     return 0

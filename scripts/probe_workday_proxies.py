@@ -12,6 +12,7 @@ and ``WORKDAY_REQUESTS_PER_SECOND`` for a small pool.
 """
 
 import os
+import re
 import time
 
 import requests
@@ -59,7 +60,22 @@ def probe(proxy):
         )
         return str(response.status_code)
     except Exception as exc:  # noqa: BLE001 - diagnostic prints the failure kind
-        return type(exc).__name__
+        return failure_kind(exc)
+
+
+def failure_kind(exc):
+    """Exception type plus the proxy's tunnel status, never the proxy URL.
+
+    ``ProxyError(407)`` means that proxy's credentials are rejected (the
+    adapter parks it); any other ProxyError is a dead or refusing tunnel.
+    """
+    kind = type(exc).__name__
+    match = re.search(r"Tunnel connection failed: (\d{3})", str(exc))
+    if match:
+        return "{}({})".format(kind, match.group(1))
+    if "Proxy Authentication Required" in str(exc):
+        return "{}(407)".format(kind)
+    return kind
 
 
 def main():

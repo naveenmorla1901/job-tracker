@@ -55,17 +55,25 @@ _workday_blocked_until = {}
 # round-robin so one IP's budget does not gate the whole cycle; every other
 # host stays direct.
 def _parse_workday_proxies(value):
-    """Split a comma/newline separated proxy list, keeping order."""
+    """Split a comma/newline separated proxy list, keeping order, dropping repeats.
+
+    A repeated entry would share one slot in the cross-worker cooldown arrays
+    and get twice the traffic, so each proxy appears once.
+    """
     proxies = []
     for chunk in (value or "").replace(",", "\n").splitlines():
         chunk = chunk.strip()
-        if chunk:
+        if chunk and chunk not in proxies:
             proxies.append(chunk)
     return proxies
 
 
+# Deploy merges both secrets into WORKDAY_PROXY_URLS; merge here too so a host
+# that still sets both gets the same pool scripts/probe_workday_proxies.py sees.
 _WORKDAY_PROXIES = _parse_workday_proxies(
-    os.getenv("WORKDAY_PROXY_URLS") or os.getenv("WORKDAY_PROXY_URL", "")
+    "\n".join(
+        filter(None, (os.getenv("WORKDAY_PROXY_URLS"), os.getenv("WORKDAY_PROXY_URL")))
+    )
 )
 # Proxies recover from a 429 at very different speeds: the production probe
 # (scripts/probe_workday_proxies.py) saw one answer again after 30s while
@@ -106,10 +114,15 @@ _workday_proxy_failures = {}
 # rediscovering the same 429.
 _workday_shared_proxy_until = None
 _workday_shared_proxy_counts = None
-# A 407 means the pool's credentials are rejected, not that one IP is tired.
-# Retrying the remaining proxies would fail the same way, so the whole pool is
-# switched off for the process and requests fall back to direct egress.
+# A 407 means that proxy's credentials are rejected. The pool merges entries
+# from more than one secret, so one stale entry must not switch the healthy
+# ones off: a 407 parks just that proxy for the failure-max cooldown (shared
+# with every worker). Only when every proxy has answered 407 is the pool
+# switched off for the process, falling back to direct egress. Direct egress
+# from the datacenter IP is throttled almost completely, so disabling the pool
+# on the first 407 failed ~200 Workday boards in a cycle.
 _workday_proxy_disabled = False
+_workday_proxy_auth_failed = set()
 # Spawn workers start at different points so six first requests do not all
 # land on the same proxy.
 _workday_proxy_index = (
@@ -125,6 +138,7 @@ def set_workday_proxy(value):
     _workday_proxy_blocked_until.clear()
     _workday_proxy_strikes.clear()
     _workday_proxy_failures.clear()
+    _workday_proxy_auth_failed.clear()
     _workday_proxy_disabled = False
 
 
@@ -298,6 +312,29 @@ def _is_proxy_auth_failure(exc):
     """True when the proxy rejected our credentials (HTTP 407)."""
     text = str(exc)
     return "407" in text or "Proxy Authentication Required" in text
+
+
+def _note_workday_proxy_auth_failure(proxy, exc):
+    """Park a proxy whose credentials were rejected; True once all are rejected."""
+    _workday_proxy_auth_failed.add(proxy)
+    failures = max(
+        _shared_count(1, _workday_proxy_slot(proxy)),
+        _workday_proxy_failures.get(proxy, 0),
+    )
+    _workday_proxy_failures[proxy] = failures + 1
+    _set_shared_count(1, _workday_proxy_slot(proxy), failures + 1)
+    _block_workday_proxy(
+        proxy, time.monotonic() + _WORKDAY_PROXY_FAILURE_COOLDOWN_MAX
+    )
+    if set(_WORKDAY_PROXIES) <= _workday_proxy_auth_failed:
+        _disable_workday_proxy(exc)
+        return True
+    logger.warning(
+        "Workday proxy %s of %s rejected its credentials (407); parked",
+        (_workday_proxy_slot(proxy) or 0) + 1,
+        len(_WORKDAY_PROXIES),
+    )
+    return False
 
 
 def _disable_workday_proxy(reason):
@@ -605,15 +642,18 @@ def _install_http_retries():
                         raise
                     attempts -= 1
                     if _is_proxy_auth_failure(exc):
-                        # 407: the credentials are bad for every proxy.
-                        _disable_workday_proxy(exc)
-                        direct_fallback = True
+                        # 407: this proxy's credentials are bad. Only when
+                        # every proxy is rejected is direct egress the last
+                        # resort; otherwise rotate to the next proxy.
+                        if _note_workday_proxy_auth_failure(chosen, exc):
+                            direct_fallback = True
+                            continue
                     else:
                         _note_workday_proxy_failure(chosen)
-                        if attempts <= 0:
-                            if pool_mode:
-                                return cooldown_response(request)
-                            direct_fallback = True
+                    if attempts <= 0:
+                        if pool_mode:
+                            return cooldown_response(request)
+                        direct_fallback = True
                     continue
                 except requests.exceptions.Timeout:
                     # A hung tunnel should not hold a worker until the OS
