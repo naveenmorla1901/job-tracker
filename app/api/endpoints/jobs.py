@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from typing import List, Optional, Union
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 
 from app.db.database import get_db
@@ -11,6 +11,7 @@ from app.db.models import Job, Role
 from app.db.crud import get_or_create_role
 from app.matching import get_matcher
 from app.role_categories import CATEGORIES, classify_title
+from app.role_families import DEFAULT_FAMILIES, FAMILIES, classify_family, unknown_families
 from app.job_signals import (
     LEVELS,
     LOCATION_SCOPES,
@@ -69,6 +70,27 @@ _SPONSORSHIP_DOC = (
     "drop postings that rule sponsorship out"
 )
 
+SORT_POSTED = "posted"
+SORT_FIRST_SEEN = "first_seen"
+SORT_OPTIONS = (SORT_POSTED, SORT_FIRST_SEEN)
+_SORT_DOC = (
+    "posted = newest original posting date first (ties: newest first seen); "
+    "first_seen = newest to this tracker first. Neither uses the match score."
+)
+
+
+def _check_sort(sort: str) -> str:
+    if sort not in SORT_OPTIONS:
+        raise HTTPException(422, f"sort must be one of {SORT_OPTIONS}")
+    return sort
+
+
+def _order_by(sort: str):
+    if sort == SORT_FIRST_SEEN:
+        return (Job.first_seen.desc(), Job.date_posted.desc(), Job.id.desc())
+    return (Job.date_posted.desc(), Job.first_seen.desc(), Job.id.desc())
+
+
 @router.get("/")
 def get_jobs(
     db: Session = Depends(get_db),
@@ -83,10 +105,12 @@ def get_jobs(
     location_scope: str = Query(SCOPE_ANY, description=_LOCATION_SCOPE_DOC),
     sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
     level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
+    sort: str = Query(SORT_POSTED, description=_SORT_DOC),
 ):
     """
     Get job listings with enhanced filtering
     """
+    _check_sort(sort)
     # Add debugging logs
     logger.info(f"Request params: role={role}, company={company}, days={days}, location={location}, employment_type={employment_type}")
     
@@ -156,7 +180,7 @@ def get_jobs(
         # Apply the filter using the day start to ensure we get full days
         query = query.filter(Job.date_posted >= day_start)
     
-    query = query.order_by(Job.date_posted.desc())
+    query = query.order_by(*_order_by(sort))
     if signal_filter.active:
         # Tags come from the description, so these filters run in Python over
         # the whole window; total is then the filtered count.
@@ -387,6 +411,7 @@ def get_ai_ds_jobs(
     location_scope: str = Query(SCOPE_ANY, description=_LOCATION_SCOPE_DOC),
     sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
     level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
+    sort: str = Query(SORT_POSTED, description=_SORT_DOC),
 ):
     """Active AI / data jobs, classified by title on the server.
 
@@ -396,6 +421,7 @@ def get_ai_ds_jobs(
     """
     wanted = set(category or CATEGORIES)
     signal_filter = _SignalFilter(location_scope, sponsorship, level)
+    _check_sort(sort)
 
     query = db.query(
         Job.id, Job.job_id, Job.job_title, Job.company, Job.location,
@@ -411,7 +437,7 @@ def get_ai_ds_jobs(
 
     jobs_list = []
     category_counts = {name: 0 for name in CATEGORIES}
-    for row in query.order_by(Job.date_posted.desc()).all():
+    for row in query.order_by(*_order_by(sort)).all():
         categories = [c for c in classify_title(row.job_title) if c in wanted]
         if not categories:
             continue
@@ -445,6 +471,136 @@ def get_ai_ds_categories():
         "levels": LEVELS,
         "location_scopes": list(LOCATION_SCOPES),
         "sponsorship_filters": list(SPONSORSHIP_FILTERS),
+    }
+
+
+MAX_LATEST_HOURS = 60 * 24
+MAX_LATEST_SCAN = 20000
+
+
+def posted_cutoff(hours: int, now: Optional[datetime] = None) -> datetime:
+    """Earliest date_posted kept by a "posted within the last N hours" filter.
+
+    Most boards only publish a posting *date*, which upsert_job stores as
+    midnight, so a date-only posting is kept when its day is on or after the
+    day the window starts: a job dated yesterday may well be 5 hours old.
+    """
+    now = now or datetime.utcnow()
+    start = now - timedelta(hours=hours)
+    return datetime(start.year, start.month, start.day)
+
+
+def _posted_within(date_posted: Optional[datetime], hours: int, now: datetime) -> bool:
+    if date_posted is None:
+        return False
+    if date_posted.time() == datetime.min.time():
+        return date_posted >= posted_cutoff(hours, now)
+    return date_posted >= now - timedelta(hours=hours)
+
+
+def _naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """The DB stores naive UTC; accept an aware `since` from any timezone."""
+    if value is not None and value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+@router.get("/latest/families")
+def get_latest_families():
+    """Role families accepted by /latest and the default DS / ML / AI subset."""
+    return {
+        "families": FAMILIES,
+        "default_families": DEFAULT_FAMILIES,
+        "sorts": list(SORT_OPTIONS),
+    }
+
+
+@router.get("/latest")
+def get_latest_jobs(
+    db: Session = Depends(get_db),
+    hours: int = Query(72, ge=1, le=MAX_LATEST_HOURS, description="Posted within the last N hours"),
+    family: Optional[List[str]] = Query(
+        None, description=f"Any of {FAMILIES}; default {DEFAULT_FAMILIES}"
+    ),
+    company: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+    since: Optional[datetime] = Query(
+        None, description="Only jobs first seen after this time (ISO 8601; naive = UTC)"
+    ),
+    sort: str = Query(SORT_POSTED, description=_SORT_DOC),
+    location_scope: str = Query(SCOPE_ANY, description=_LOCATION_SCOPE_DOC),
+    sponsorship: str = Query(SPONSOR_ANY, description=_SPONSORSHIP_DOC),
+    level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+):
+    """Newest DS / ML / AI postings, independent of the resume match score.
+
+    Jobs are kept by title family (app/role_families.py) and posting window,
+    then sorted by original posting date (or by when the tracker first saw
+    them). ``since`` turns this into a "new since my last visit" view.
+    """
+    _check_sort(sort)
+    unknown = unknown_families(family or [])
+    if unknown:
+        raise HTTPException(422, f"unknown family(ies) {unknown}; expected {FAMILIES}")
+    wanted = set(family or DEFAULT_FAMILIES)
+    signal_filter = _SignalFilter(location_scope, sponsorship, level)
+    now = datetime.utcnow()
+    since = _naive_utc(since)
+
+    query = db.query(
+        Job.id, Job.job_id, Job.job_title, Job.company, Job.location,
+        Job.job_url, Job.date_posted, Job.employment_type, Job.first_seen,
+        Job.description,
+    ).filter(Job.is_active == True, Job.date_posted >= posted_cutoff(hours, now))  # noqa: E712
+
+    if since is not None:
+        query = query.filter(Job.first_seen > since)
+    if company:
+        query = query.filter(Job.company.in_(company))
+    if search:
+        term = f"%{search}%"
+        query = query.filter(or_(Job.job_title.ilike(term), Job.description.ilike(term)))
+
+    jobs_list = []
+    family_counts = {name: 0 for name in FAMILIES}
+    for row in query.order_by(*_order_by(sort)).limit(MAX_LATEST_SCAN).all():
+        if not _posted_within(row.date_posted, hours, now):
+            continue
+        families = [f for f in classify_family(row.job_title) if f in wanted]
+        if not families:
+            continue
+        signals = job_signals(row.job_title, row.location, row.description)
+        if not signal_filter.accepts(signals):
+            continue
+        for name in families:
+            family_counts[name] += 1
+        jobs_list.append({
+            "id": row.id,
+            "job_id": row.job_id,
+            "job_title": row.job_title,
+            "company": row.company,
+            "location": row.location,
+            "job_url": row.job_url,
+            "date_posted": row.date_posted.strftime("%Y-%m-%d") if row.date_posted else None,
+            "employment_type": row.employment_type,
+            "families": families,
+            "first_seen": row.first_seen.strftime("%Y-%m-%d %H:%M:%S") if row.first_seen else None,
+            **signals,
+        })
+
+    total = len(jobs_list)
+    return {
+        "jobs": jobs_list[offset:offset + limit],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "family_counts": family_counts,
+        "sort": sort,
+        "hours": hours,
+        "since": since.strftime("%Y-%m-%d %H:%M:%S") if since else None,
+        "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 

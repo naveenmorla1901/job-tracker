@@ -193,6 +193,27 @@ def format_job_date(date_str):
         logger.error(f"Error formatting date '{date_str}': {str(e)}")
         return date_str
 
+def format_posted_date(date_str, today=None):
+    """Board posting date as relative + absolute, e.g. "Today · 2026-12-11".
+
+    Boards publish a date, not a time, so this is day-granular; the tracker's
+    own first-seen time (format_job_date) carries the hours.
+    """
+    try:
+        posted = pd.to_datetime(date_str).date()
+    except Exception:
+        return str(date_str or "—")
+    today = today or dashboard_today()
+    days = (today - posted).days
+    if days <= 0:
+        rel = "Today"
+    elif days == 1:
+        rel = "Yesterday"
+    else:
+        rel = f"{days}d ago"
+    return f"{rel} · {posted.strftime('%Y-%m-%d')}"
+
+
 def check_api_status():
     """Check if the API is available and return status"""
     try:

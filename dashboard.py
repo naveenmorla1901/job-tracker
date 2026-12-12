@@ -21,6 +21,7 @@ sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 # Import dashboard components
 from dashboard_components.jobs_page import display_jobs_page
 from dashboard_components.ai_jobs_page import display_ai_jobs_page
+from dashboard_components.latest_jobs_page import display_latest_jobs_page
 from dashboard_components.matches_page import display_matches_page
 from app.dashboard.logs import display_logs_page
 from app.dashboard.auth import login_page, user_settings_page, user_menu, is_authenticated, is_admin, auth_required, admin_required, check_for_auth_cookie
@@ -125,7 +126,7 @@ def main():
     
     # Initialize session state for page navigation if not exists
     if 'page' not in st.session_state:
-        st.session_state.page = 'matches'
+        st.session_state.page = 'latest'
     
     # Display user auth menu in sidebar
     user_menu()
@@ -135,8 +136,8 @@ def main():
     
     # Different navigation options based on auth status
     if is_authenticated():
-        # Best Matches first: it is the profile-filtered view the tracker is for.
-        pages = ["Best Matches", "AI & DS Jobs", "Jobs Dashboard"]
+        # Newest first: catching postings early matters more than the score.
+        pages = ["Newest DS/ML/AI", "Best Matches", "AI & DS Jobs", "Jobs Dashboard"]
         
         # Add admin pages if user is admin
         if is_admin():
@@ -145,7 +146,9 @@ def main():
         page = st.sidebar.radio("Go to", pages)
         
         # Map selected page to session state
-        if page == "Best Matches":
+        if page == "Newest DS/ML/AI":
+            st.session_state.page = 'latest'
+        elif page == "Best Matches":
             st.session_state.page = 'matches'
         elif page == "Jobs Dashboard":
             st.session_state.page = 'jobs'
@@ -158,10 +161,12 @@ def main():
         # Analytics page removed as requested
     else:
         # Not authenticated, simplified menu
-        pages = ["Best Matches", "AI & DS Jobs", "Jobs Dashboard", "Login"]
+        pages = ["Newest DS/ML/AI", "Best Matches", "AI & DS Jobs", "Jobs Dashboard", "Login"]
         page = st.sidebar.radio("Go to", pages)
 
-        if page == "Best Matches":
+        if page == "Newest DS/ML/AI":
+            st.session_state.page = 'latest'
+        elif page == "Best Matches":
             st.session_state.page = 'matches'
         elif page == "Jobs Dashboard":
             st.session_state.page = 'jobs'
@@ -173,7 +178,9 @@ def main():
     # Display the selected page based on session state
     current_page = st.session_state.page
     
-    if current_page == 'matches':
+    if current_page == 'latest':
+        display_latest_jobs_page()
+    elif current_page == 'matches':
         display_matches_page()
     elif current_page == 'jobs':
         display_jobs_page()

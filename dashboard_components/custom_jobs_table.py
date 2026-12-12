@@ -5,7 +5,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
 import html as html_lib
-from dashboard_components.utils import format_job_date
+from dashboard_components.utils import format_job_date, format_posted_date
 from app.dashboard.auth import is_authenticated, get_current_user
 from app.db.database import get_db
 from app.db.models import UserJob, Job, User
@@ -72,12 +72,44 @@ def mark_job_applied(user_email, job_id):
         return False
 
 
-def display_custom_jobs_table(df_jobs):
+SORT_POSTED = "posted"
+SORT_FIRST_SEEN = "first_seen"
+
+
+def sort_jobs(df_jobs, sort_by=None):
+    """Order rows for the table.
+
+    sort_by "posted": newest original posting date first (ties: newest first
+    seen); "first_seen": newest to the tracker first. None keeps the legacy
+    order (match score when present, else first seen). Never uses the score
+    unless sort_by is None.
+    """
+    def _by(cols):
+        cols = [c for c in cols if c in df_jobs.columns]
+        return df_jobs.sort_values(by=cols, ascending=[False] * len(cols), kind="mergesort") if cols else df_jobs
+
+    if sort_by == SORT_POSTED:
+        return _by(["date_posted", "first_seen"])
+    if sort_by == SORT_FIRST_SEEN:
+        return _by(["first_seen", "date_posted"])
+    if "match_score" in df_jobs.columns:
+        return _by(["match_score", "first_seen"])
+    if "first_seen" in df_jobs.columns:
+        return _by(["first_seen"])
+    return _by(["date_posted"])
+
+
+def display_custom_jobs_table(df_jobs, sort_by=None, show_first_seen=False,
+                              new_since=None, header="Job Listings"):
     """Render the jobs table.
 
     Logged-in users: clicking "Apply Now" opens the external URL *and*
     marks the job as applied in the DB.  Already-applied jobs show a
     green "Applied" button instead of blue.
+
+    show_first_seen: "Posted" shows the board's posting date (relative and
+    absolute) and a separate "First seen" column shows when the tracker found
+    it. new_since (naive UTC datetime): rows first seen after it get a NEW tag.
     """
 
     user_email = None
@@ -98,21 +130,14 @@ def display_custom_jobs_table(df_jobs):
             applied_ids.add(job_id_str)
         st.query_params.clear()
 
-    st.header("Job Listings")
+    if header:
+        st.header(header)
 
     # --- Sort ---------------------------------------------------------------
     show_match = "match_score" in df_jobs.columns
-    if show_match:
-        sort_cols = ["match_score"]
-        ascending = [False]
-        if "first_seen" in df_jobs.columns:
-            sort_cols.append("first_seen")
-            ascending.append(False)
-        df_jobs = df_jobs.sort_values(by=sort_cols, ascending=ascending)
-    elif "first_seen" in df_jobs.columns:
-        df_jobs = df_jobs.sort_values(by="first_seen", ascending=False)
-    else:
-        df_jobs = df_jobs.sort_values(by="date_posted", ascending=False)
+    df_jobs = sort_jobs(df_jobs, sort_by)
+    show_first_seen = show_first_seen and "first_seen" in df_jobs.columns and not show_match
+    new_since_str = new_since.strftime("%Y-%m-%d %H:%M:%S") if new_since else None
 
     # --- Columns ---------------------------------------------------------------
     show_visa = "sponsorship" in df_jobs.columns
@@ -124,15 +149,28 @@ def display_custom_jobs_table(df_jobs):
         columns.append(("Visa", 8, "text-align: center;"))
     if show_match:
         columns += [("Match", 6, "text-align: center;"), ("Matched Skills", 12, "")]
-    columns += [("Posted Date", 10 if show_match else 14, "font-weight: bold;"),
-                ("Job Type", 7 if show_match else 10, ""),
-                ("Apply", 9, "text-align: center;")]
+    if show_first_seen:
+        columns = [("Job Title", 24, ""), ("Company", 13, ""), ("Location", 14, "")]
+        if show_visa:
+            columns.append(("Visa", 8, "text-align: center;"))
+        columns += [("Posted", 12, "font-weight: bold;"),
+                    ("First seen", 12, ""),
+                    ("Job Type", 8, ""),
+                    ("Apply", 9, "text-align: center;")]
+    else:
+        columns += [("Posted Date", 10 if show_match else 14, "font-weight: bold;"),
+                    ("Job Type", 7 if show_match else 10, ""),
+                    ("Apply", 9, "text-align: center;")]
 
     # --- Build HTML table rows ----------------------------------------------
     rows_html = ""
     for _, row in df_jobs.iterrows():
         job_id = str(row["id"])
-        date_posted = html_lib.escape(str(format_job_date(row.get("first_seen", row["date_posted"]))))
+        if show_first_seen:
+            date_posted = html_lib.escape(format_posted_date(row["date_posted"]))
+            first_seen = html_lib.escape(str(format_job_date(row["first_seen"])))
+        else:
+            date_posted = html_lib.escape(str(format_job_date(row.get("first_seen", row["date_posted"]))))
         job_url = html_lib.escape(row["job_url"].strip() if isinstance(row.get("job_url"), str) else "#")
         title = html_lib.escape(str(row["job_title"]))
         company = html_lib.escape(str(row["company"]))
@@ -146,8 +184,11 @@ def display_custom_jobs_table(df_jobs):
         job_type = html_lib.escape(str(row.get("employment_type", "N/A")))
         already_applied = job_id in applied_ids
 
+        title_cell = title
+        if new_since_str and str(row.get("first_seen") or "") > new_since_str:
+            title_cell = "<span class='tag tag-new'>NEW</span> " + title
         cells = [
-            f"<td title='{title}'>{title}</td>",
+            f"<td title='{title}'>{title_cell}</td>",
             f"<td>{company}</td>",
             f"<td title='{html_lib.escape(location_text)}'>{location}</td>",
         ]
@@ -207,8 +248,10 @@ def display_custom_jobs_table(df_jobs):
                 f"class='apply-btn apply-btn-new'>Apply Now</a>"
             )
 
+        cells.append(f"<td>{date_posted}</td>")
+        if show_first_seen:
+            cells.append(f"<td>{first_seen}</td>")
         cells += [
-            f"<td>{date_posted}</td>",
             f"<td>{job_type}</td>",
             f"<td style='text-align:center'>{btn}</td>",
         ]
@@ -252,6 +295,7 @@ def display_custom_jobs_table(df_jobs):
             display: inline-block; padding: 1px 6px; border-radius: 8px;
             font-size: 0.7rem; font-weight: bold; vertical-align: middle;
         }}
+        .tag-new {{ background-color: #e65100; color: #fff3e0; }}
         .tag-unclear {{ background-color: #4e342e; color: #ffcc80; }}
         .tag-nonus {{ background-color: #4a148c; color: #e1bee7; }}
         .visa-yes {{ background-color: #1b5e20; color: #b9f6ca; }}

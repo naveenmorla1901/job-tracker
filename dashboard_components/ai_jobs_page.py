@@ -16,7 +16,11 @@ import plotly.express as px
 import streamlit as st
 
 from dashboard_components.utils import dashboard_today, fetch_data, fetch_data_with_params
-from dashboard_components.custom_jobs_table import display_custom_jobs_table
+from dashboard_components.custom_jobs_table import (
+    SORT_FIRST_SEEN,
+    SORT_POSTED,
+    display_custom_jobs_table,
+)
 from dashboard_components.filters import signal_filter_sidebar, signal_summary
 
 logger = logging.getLogger('job_tracker.dashboard.ai_jobs_page')
@@ -57,6 +61,11 @@ def display_ai_jobs_page():
     st.sidebar.header("Filters")
     time_label = st.sidebar.radio("Posted", list(TIME_OPTIONS.keys()), index=0, key="ai_time")
     request_days, date_rule = TIME_OPTIONS[time_label]
+    sort_label = st.sidebar.radio(
+        "Sort by", ["Posted date (newest)", "First seen by tracker"], key="ai_sort",
+        help="Neither uses the resume match score.",
+    )
+    sort_by = SORT_POSTED if sort_label.startswith("Posted") else SORT_FIRST_SEEN
 
     categories_data = fetch_data("jobs/ai-ds/categories") or {}
     all_categories = categories_data.get("categories") or DEFAULT_CATEGORIES
@@ -76,7 +85,7 @@ def display_ai_jobs_page():
 
     # -- Fetch -----------------------------------------------------------
     # +1 day so a UTC host still receives Eastern "today" rows after midnight UTC
-    params = [("days", request_days + 1)]
+    params = [("days", request_days + 1), ("sort", sort_by)]
     params += [("category", c) for c in selected_categories]
     params += [("company", c) for c in selected_companies]
     if search_term:
@@ -142,7 +151,7 @@ def display_ai_jobs_page():
                 fig.update_traces(textinfo="label+value")
                 st.plotly_chart(fig, use_container_width=True)
 
-        display_custom_jobs_table(df)
+        display_custom_jobs_table(df, sort_by=sort_by, show_first_seen=True)
 
     except Exception as e:
         st.error(f"Error processing job data: {str(e)}")

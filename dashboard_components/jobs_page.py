@@ -16,7 +16,11 @@ from dashboard_components.utils import (
     get_api_url,
 )
 from app.dashboard.auth import is_authenticated
-from dashboard_components.custom_jobs_table import display_custom_jobs_table
+from dashboard_components.custom_jobs_table import (
+    SORT_FIRST_SEEN,
+    SORT_POSTED,
+    display_custom_jobs_table,
+)
 from dashboard_components.filters import signal_filter_sidebar
 
 # Configure logging
@@ -117,6 +121,12 @@ def display_jobs_page():
     st.markdown(f"Showing jobs for: **{time_periods_str}**")
     st.markdown(f"Date range: **{start_date.strftime('%Y-%m-%d')}** to **{today.strftime('%Y-%m-%d')}**")
 
+    sort_label = st.sidebar.radio(
+        "Sort by", ["Posted date (newest)", "First seen by tracker"], key="jobs_sort",
+        help="Neither uses the resume match score.",
+    )
+    sort_by = SORT_POSTED if sort_label.startswith("Posted") else SORT_FIRST_SEEN
+
     signal_params = signal_filter_sidebar("jobs")
 
     # Search box
@@ -145,6 +155,7 @@ def display_jobs_page():
         request_params.append(("search", search_term))
 
     request_params.append(("limit", 1000))
+    request_params.append(("sort", sort_by))
     request_params += signal_params
 
     # Fetch job listings with custom params
@@ -331,7 +342,7 @@ def display_jobs_page():
                             st.info("Company data not available for visualization")
 
                 # Display job listings table using our custom component
-                display_custom_jobs_table(df_jobs)
+                display_custom_jobs_table(df_jobs, sort_by=sort_by, show_first_seen=True)
         except Exception as e:
             st.error(f"Error processing job data: {str(e)}")
             logger.error(f"Error processing job data: {str(e)}")

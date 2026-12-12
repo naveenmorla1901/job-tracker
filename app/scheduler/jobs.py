@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.db.models import ScraperRun, Job
 from app.db.crud import upsert_jobs, mark_inactive_jobs
+from app.alerts import AlertFlusher
 from app.job_window import filter_jobs_to_window
 from app.scrapers import (
     get_all_scrapers,
@@ -1265,6 +1266,10 @@ def _run_scraper_cycle(days_back=7):
         workday_rate or "unlimited",
     )
 
+    # New-job alerts go out as results land (throttled), and once more at the
+    # end of the cycle. Off unless JOB_ALERTS_CHANNEL is configured.
+    alerts = AlertFlusher(started)
+
     # spawn, not fork: the API process has live threads and DB connections
     context = multiprocessing.get_context("spawn")
     pool_restarts = 0
@@ -1345,6 +1350,7 @@ def _run_scraper_cycle(days_back=7):
                         except Exception as exc:  # worker died (e.g. out of memory)
                             result = _crash_result(name, exc)
                         record_scraper_result(result)
+                        alerts.maybe_flush()
                         if pending:
                             name = pending.pop(0)
                             try:
@@ -1371,6 +1377,7 @@ def _run_scraper_cycle(days_back=7):
                 pending.clear()
                 break
 
+    alerts.flush()
     _log_cycle_summary(total, started)
 
 def check_for_expired_jobs():
