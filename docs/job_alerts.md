@@ -48,3 +48,9 @@ JOB_ALERT_EXCLUDE=intern
 ```
 
 Then install the ntfy app on your phone and subscribe to the same topic.
+
+## Fast lane
+
+The regular alerts follow the scraper cycle. For alerts within about 10 minutes
+on boards with public feeds, plus sheet queueing and an outreach pack, see
+[fast_watch.md](fast_watch.md). Jobs the fast lane alerted are not alerted again here.

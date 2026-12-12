@@ -229,3 +229,16 @@ def test_last_visit_store(tmp_path):
     assert read_last_visit("me", path) == t2
     assert mark_all_seen(second, "me", now=t2 + timedelta(hours=1), path=path) == t2 + timedelta(hours=1)
     assert session_baseline(second, "me", path=path) == t2 + timedelta(hours=1)
+
+
+def test_ntfy_sender_carries_fast_lane_tags_and_buttons(tmp_path):
+    config = _config(tmp_path, NTFY_TOPIC="my-topic")
+    job = dict(_one_job()[0], ntfy_tags="fastjob,queued",
+               ntfy_actions="view, Apply, https://example.com/1; view, Recruiter, https://www.linkedin.com/x")
+    with mock.patch.object(alerts.requests, "post") as post:
+        build_sender(config)("New job", "body", [job])
+        build_sender(config)("Job watcher problem", "body", [{"job_url": "", "ntfy_tags": "warning"}])
+    first, second = (call.kwargs["headers"] for call in post.call_args_list)
+    assert first["Tags"] == "fastjob,queued"
+    assert first["Actions"].decode().startswith("view, Apply, https://example.com/1")
+    assert second["Tags"] == "warning" and "Click" not in second

@@ -1,0 +1,22 @@
+[Unit]
+Description=Job Tracker fast lane (new DS/ML/AI postings within minutes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=your_username
+Group=your_username
+WorkingDirectory=/path/to/job_tracker
+# Settings (ntfy topic, sheet connector URL and key, Clay webhook) live in
+# ~/.job_tracker/alerts.env of the user above, never in this file.
+ExecStart=/path/to/job_tracker/venv/bin/python -m app.fast_watch --loop
+Restart=always
+RestartSec=30s
+Environment="PYTHONPATH=/path/to/job_tracker"
+Environment="PYTHONUNBUFFERED=1"
+# Light on purpose: it shares the home server with other services.
+Nice=10
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

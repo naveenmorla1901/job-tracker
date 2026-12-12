@@ -1,0 +1,658 @@
+"""
+Fast lane: notice a new DS / ML / AI posting within minutes, not hours.
+
+The full scraper cycle runs a few times each weekday morning, so a posting
+that lands in the afternoon waits until the next day. This watcher polls only
+the boards that publish a free public job feed (Greenhouse, Lever, Ashby,
+SmartRecruiters) with one request per board, every few minutes, and for each
+new posting that passes the title, location and sponsorship screens it:
+
+1. queues the link at row 2 of the "New Jobs" sheet through the Apps Script
+   connector the Job Apply Extension already uses (that script skips links that
+   are already queued or applied),
+2. sends one alert on the configured channel with the apply link and an
+   outreach pack (``app/outreach.py``), tagged so a local launcher can start a
+   short apply run,
+3. optionally hands the job to a Clay webhook table to find named contacts.
+
+It never applies, never messages anyone and never writes to the database; the
+regular cycle stores the job later and skips alerting it again because the
+fast watcher's handled keys are shared with ``app/alerts.py``.
+
+The first read of a board only records what is there (no alerts), so turning
+it on, or adding a board, does not replay the backlog.
+
+Run it:
+    python -m app.fast_watch --list-boards
+    python -m app.fast_watch --once --dry-run      # one pass, print, send nothing
+    python -m app.fast_watch --loop                # the service (job-tracker-fastwatch.service)
+
+Settings: the same ``~/.job_tracker/alerts.env`` file as the alerts (see
+docs/fast_watch.md). Nothing secret lives in this repository.
+"""
+import argparse
+import ast
+import html
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+import requests
+
+from app import outreach
+from app.alerts import CONFIG_DIR, AlertConfig, build_sender
+from app.job_signals import SPONSORSHIP_NOT_INCLUDED, detect_sponsorship
+
+logger = logging.getLogger("job_tracker.fast_watch")
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRAPERS_DIR = ROOT / "app" / "scrapers"
+SCHEDULER_FILE = ROOT / "app" / "scheduler" / "jobs.py"
+DEFAULT_STATE_FILE = CONFIG_DIR / "fast_watch_state.json"
+DEFAULT_EVENTS_FILE = CONFIG_DIR / "fast_watch_events.jsonl"
+
+ATS_TYPES = ("greenhouse", "ashby", "lever", "smartrecruiters")
+_BOARD_CALL_RE = re.compile(
+    r"fetch_(greenhouse|ashby|lever|smartrecruiters)_jobs\(\s*[\"']([^\"']+)[\"']"
+)
+HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+}
+HTTP_TIMEOUT = 25
+SEEN_RETENTION = timedelta(days=60)
+FAST_TAG = "fastjob"
+
+
+# ---------------------------------------------------------------------------
+# Boards
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Board:
+    ats: str
+    board: str
+    company: str
+    scraper: str = ""
+
+    @property
+    def key(self) -> str:
+        return f"{self.ats}:{self.board}"
+
+
+def load_company_names(path: Path = SCHEDULER_FILE) -> Dict[str, str]:
+    """COMPANY_NAMES from the scheduler, read without importing it (no DB, no pool)."""
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "COMPANY_NAMES" for t in node.targets
+        ):
+            try:
+                return dict(ast.literal_eval(node.value))
+            except ValueError:
+                return {}
+    return {}
+
+
+def discover_boards(scrapers_dir: Path = SCRAPERS_DIR,
+                    company_names: Optional[Dict[str, str]] = None) -> List[Board]:
+    """Every scraper that reads a public-feed board, as (ats, board, company).
+
+    Company names follow the scheduler's COMPANY_NAMES so alert keys match the
+    rows the regular cycle writes.
+    """
+    names = load_company_names() if company_names is None else company_names
+    boards: Dict[str, Board] = {}
+    for path in sorted(Path(scrapers_dir).glob("*.py")):
+        if path.name.startswith("_") or path.stem in ("ats_boards", "base"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for ats, board in _BOARD_CALL_RE.findall(text):
+            item = Board(ats, board, names.get(path.stem, path.stem.capitalize()), path.stem)
+            boards.setdefault(item.key, item)
+    return list(boards.values())
+
+
+def parse_extra_boards(value: str) -> List[Board]:
+    """``ats:board[:Company Name]`` entries, comma separated, for boards with no scraper."""
+    boards = []
+    for part in [p.strip() for p in (value or "").split(",") if p.strip()]:
+        pieces = [p.strip() for p in part.split(":", 2)]
+        if len(pieces) < 2 or pieces[0].lower() not in ATS_TYPES or not pieces[1]:
+            logger.warning("Ignoring FAST_WATCH_EXTRA_BOARDS entry %r (want ats:board[:Company])", part)
+            continue
+        company = pieces[2] if len(pieces) == 3 and pieces[2] else pieces[1].capitalize()
+        boards.append(Board(pieces[0].lower(), pieces[1], company))
+    return boards
+
+
+# ---------------------------------------------------------------------------
+# Fetching one board (list endpoint only; one request)
+# ---------------------------------------------------------------------------
+def _parse_time(value) -> Optional[datetime]:
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def html_to_text(value: Optional[str]) -> str:
+    text = html.unescape(value or "")
+    text = re.sub(r"<(br|/p|/li|/h\d|/div)[^>]*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+
+
+def _job(job_id, title, location, url, posted, description=None) -> dict:
+    return {
+        "job_id": str(job_id),
+        "job_title": (title or "").strip(),
+        "location": location or "N/A",
+        "job_url": url,
+        "posted": posted,
+        "description": description,
+    }
+
+
+def fetch_board(board: Board, session=requests) -> List[dict]:
+    if board.ats == "greenhouse":
+        r = session.get(f"https://boards-api.greenhouse.io/v1/boards/{board.board}/jobs",
+                        headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return [
+            _job(j.get("id"), j.get("title"), (j.get("location") or {}).get("name"),
+                 j.get("absolute_url"), _parse_time(j.get("first_published") or j.get("updated_at")))
+            for j in r.json().get("jobs", [])
+        ]
+    if board.ats == "ashby":
+        r = session.get(f"https://api.ashbyhq.com/posting-api/job-board/{board.board}",
+                        headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return [
+            _job(j.get("id"), j.get("title"), j.get("location"), j.get("jobUrl"),
+                 _parse_time(j.get("publishedAt")), j.get("descriptionPlain") or "")
+            for j in r.json().get("jobs", []) if j.get("isListed", True)
+        ]
+    if board.ats == "lever":
+        r = session.get(f"https://api.lever.co/v0/postings/{board.board}?mode=json",
+                        headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        jobs = []
+        for j in r.json():
+            cats = j.get("categories") or {}
+            location = cats.get("location") or ", ".join(cats.get("allLocations") or [])
+            jobs.append(_job(j.get("id"), j.get("text"), location,
+                             j.get("hostedUrl") or j.get("applyUrl"), _parse_time(j.get("createdAt")),
+                             j.get("descriptionPlain") or html_to_text(j.get("description"))
+                             + "\n" + html_to_text(j.get("additionalPlain") or j.get("additional"))))
+        return jobs
+    if board.ats == "smartrecruiters":
+        jobs, offset = [], 0
+        while offset < 1000:
+            r = session.get(f"https://api.smartrecruiters.com/v1/companies/{board.board}/postings",
+                            params={"limit": 100, "offset": offset}, headers=HEADERS, timeout=HTTP_TIMEOUT)
+            r.raise_for_status()
+            payload = r.json()
+            page = payload.get("content", [])
+            for p in page:
+                loc = p.get("location") or {}
+                location = loc.get("fullLocation") or ", ".join(
+                    x for x in (loc.get("city"), loc.get("region"), loc.get("country")) if x)
+                jobs.append(_job(p.get("id"), p.get("name"), location,
+                                 f"https://jobs.smartrecruiters.com/{board.board}/{p.get('id')}",
+                                 _parse_time(p.get("releasedDate"))))
+            offset += len(page)
+            if not page or offset >= payload.get("totalFound", 0):
+                break
+        return jobs
+    raise ValueError(f"unsupported board type {board.ats}")
+
+
+def fetch_description(board: Board, job: dict, session=requests) -> str:
+    """Posting text for boards whose list feed has none (one request per new job)."""
+    if job.get("description"):
+        return job["description"]
+    if board.ats == "greenhouse":
+        r = session.get(f"https://boards-api.greenhouse.io/v1/boards/{board.board}/jobs/{job['job_id']}",
+                        headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        return html_to_text(r.json().get("content"))
+    if board.ats == "smartrecruiters":
+        r = session.get(f"https://api.smartrecruiters.com/v1/companies/{board.board}/postings/{job['job_id']}",
+                        headers=HEADERS, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        sections = (r.json().get("jobAd") or {}).get("sections") or {}
+        return html_to_text(" ".join(s.get("text", "") for s in sections.values() if isinstance(s, dict)))
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+class FastConfig:
+    def __init__(self, alert: AlertConfig):
+        self.alert = alert
+        get = alert.get
+        self.interval_minutes = max(2.0, float(get("FAST_WATCH_INTERVAL_MINUTES", "10")))
+        self.hours = _parse_hours(get("FAST_WATCH_HOURS", "7-22"))
+        self.days = _parse_days(get("FAST_WATCH_DAYS", "mon-sun"))
+        self.timezone = get("FAST_WATCH_TZ", "America/New_York")
+        self.workers = max(1, int(get("FAST_WATCH_WORKERS", "8")))
+        self.max_age_hours = float(get("FAST_WATCH_MAX_POSTED_AGE_HOURS", "48"))
+        self.fail_alert_after = max(1, int(get("FAST_WATCH_FAIL_ALERT_AFTER", "6")))
+        self.skip_ruled_out = get("FAST_WATCH_SKIP_NO_SPONSOR", "true").lower() in ("1", "true", "yes")
+        self.only_ats = [a for a in _split(get("FAST_WATCH_ATS")) if a in ATS_TYPES] or list(ATS_TYPES)
+        self.extra_boards = parse_extra_boards(get("FAST_WATCH_EXTRA_BOARDS"))
+        self.exclude_boards = set(_split(get("FAST_WATCH_EXCLUDE_BOARDS")))
+        self.sheet_url = get("SHEET_CONNECTOR_URL")
+        self.sheet_key = get("SHEET_CONNECTOR_KEY")
+        self.clay_url = get("CLAY_WEBHOOK_URL")
+        self.clay_token = get("CLAY_WEBHOOK_TOKEN")
+        self.clay_header = get("CLAY_WEBHOOK_AUTH_HEADER", "x-clay-webhook-auth")
+        self.healthcheck_url = get("FAST_WATCH_HEALTHCHECK_URL")
+        self.outreach_name = get("OUTREACH_NAME")
+        self.outreach_pitch = get("OUTREACH_PITCH")
+        self.note_limit = int(get("OUTREACH_NOTE_LIMIT", str(outreach.DEFAULT_NOTE_LIMIT)))
+        self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
+        self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
+
+    def in_window(self, now_utc: datetime) -> bool:
+        try:
+            from zoneinfo import ZoneInfo
+            local = now_utc.astimezone(ZoneInfo(self.timezone))
+        except Exception:
+            local = now_utc
+        return local.weekday() in self.days and local.hour in self.hours
+
+
+def _split(value: Optional[str]) -> List[str]:
+    return [p.strip() for p in (value or "").split(",") if p.strip()]
+
+
+def _parse_hours(value: str) -> set:
+    hours = set()
+    for part in _split(value):
+        if "-" in part:
+            start, end = (int(x) for x in part.split("-", 1))
+            hours.update(range(start, end + 1) if start <= end else list(range(start, 24)) + list(range(0, end + 1)))
+        else:
+            hours.add(int(part))
+    return {h for h in hours if 0 <= h <= 23} or set(range(24))
+
+
+_DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def _parse_days(value: str) -> set:
+    days = set()
+    for part in _split(value.lower()):
+        if "-" in part:
+            start, end = (_DAY_NAMES.index(x[:3]) for x in part.split("-", 1))
+            days.update(range(start, end + 1) if start <= end else list(range(start, 7)) + list(range(0, end + 1)))
+        elif part[:3] in _DAY_NAMES:
+            days.add(_DAY_NAMES.index(part[:3]))
+    return days or set(range(7))
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+def load_state(path: Path) -> dict:
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault("boards", {})
+    state.setdefault("handled", {})
+    state.setdefault("last_pass", None)
+    return state
+
+
+def save_state(path: Path, state: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".fast_watch", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=1, sort_keys=True)
+    os.replace(tmp, str(path))
+
+
+def handled_keys(path: Optional[Path] = None) -> set:
+    """``company|job_id`` keys the fast watcher already alerted (read by app/alerts.py)."""
+    try:
+        state = load_state(Path(path or DEFAULT_STATE_FILE).expanduser())
+    except Exception:
+        return set()
+    return set(state.get("handled", {}))
+
+
+def _append_event(path: Path, event: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, default=str) + "\n")
+    except OSError as exc:
+        logger.error("Could not write fast-watch event log: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Hand-offs
+# ---------------------------------------------------------------------------
+def queue_to_sheet(url: str, notes: str, connector_url: str, key: str, session=requests) -> dict:
+    """Ask the Apps Script connector to add the link at row 2 of "New Jobs".
+
+    Apps Script answers a POST with a redirect to the result, so follow it with
+    a GET (following it as a POST would drop the body). The key stays in the
+    body, not in the URL.
+    """
+    body = json.dumps({"key": key, "action": "queue", "url": url, "notes": notes})
+    r = session.post(connector_url, data=body, headers={"Content-Type": "text/plain"},
+                     timeout=HTTP_TIMEOUT, allow_redirects=False)
+    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+        r = session.get(r.headers["Location"], timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    try:
+        answer = r.json()
+    except ValueError:
+        raise RuntimeError(f"sheet connector answered non-JSON (HTTP {r.status_code})")
+    if not answer.get("ok"):
+        raise RuntimeError(f"sheet connector refused: {answer.get('error')}")
+    return answer
+
+
+def _posted_label(posted: Optional[datetime], now: datetime) -> str:
+    if not posted:
+        return "posted time unknown"
+    minutes = int((now - posted).total_seconds() // 60)
+    if minutes < 0:
+        minutes = 0
+    if minutes < 90:
+        return f"posted {minutes} min ago"
+    if minutes < 48 * 60:
+        return f"posted {minutes // 60} h ago"
+    return f"posted {posted.strftime('%Y-%m-%d')}"
+
+
+_SPONSOR_LINE = {
+    "included": "Sponsorship: posting offers it",
+    "not_included": "Sponsorship: posting rules it out",
+    "not_mentioned": "Sponsorship: not mentioned",
+}
+
+
+def format_alert(event: dict, now: datetime) -> Tuple[str, str]:
+    skip = event["sponsorship"] == SPONSORSHIP_NOT_INCLUDED
+    title = ("Skip (no sponsorship): " if skip else "New job: ") + f"{event['job_title']} at {event['company']}"
+    lines = [
+        f"{event['location']} · {_posted_label(event.get('posted'), now)}",
+        _SPONSOR_LINE.get(event["sponsorship"], ""),
+    ]
+    if event.get("sponsor_evidence"):
+        lines.append(f"\"{event['sponsor_evidence']}\"")
+    lines.append(f"Queue: {event.get('queue_status', 'not queued')}")
+    lines.append(event["job_url"])
+    if not skip and event.get("pack"):
+        lines.append("")
+        lines.append(outreach.format_pack(event["pack"]))
+    return title, "\n".join(line for line in lines if line is not None)
+
+
+# ---------------------------------------------------------------------------
+# One pass
+# ---------------------------------------------------------------------------
+class FastWatcher:
+    def __init__(self, config: FastConfig, boards: Optional[List[Board]] = None,
+                 sender: Optional[Callable] = None, session=requests,
+                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 dry_run: bool = False):
+        self.config = config
+        self.session = session
+        self.now = now
+        self.dry_run = dry_run
+        if boards is None:
+            boards = discover_boards() + config.extra_boards
+        self.boards = [b for b in boards
+                       if b.ats in config.only_ats and b.key not in config.exclude_boards
+                       and b.board not in config.exclude_boards]
+        self._sender = sender
+
+    # The alert channel is optional for a dry run.
+    def sender(self):
+        if self._sender is None and self.config.alert.enabled and not self.dry_run:
+            self._sender = build_sender(self.config.alert)
+        return self._sender
+
+    def _send(self, title: str, text: str, job: dict) -> bool:
+        if self.dry_run:
+            print(f"--- {title}\n{text}\n")
+            return True
+        sender = self.sender()
+        if sender is None:
+            logger.warning("No alert channel set (JOB_ALERTS_CHANNEL); alert not sent: %s", title)
+            return False
+        try:
+            sender(title, text, [job])
+            return True
+        except Exception as exc:
+            logger.error("Fast alert failed: %s", exc)
+            return False
+
+    def _fetch_all(self) -> Dict[str, Tuple[Optional[List[dict]], Optional[str]]]:
+        def one(board: Board):
+            try:
+                return board.key, (fetch_board(board, self.session), None)
+            except Exception as exc:
+                return board.key, (None, f"{type(exc).__name__}: {exc}"[:200])
+
+        with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+            return dict(pool.map(one, self.boards))
+
+    def _is_candidate(self, job: dict, now: datetime) -> bool:
+        if not job.get("job_id") or not job.get("job_url"):
+            return False
+        if not self.config.alert.matches(job["job_title"], job["location"]):
+            return False
+        posted = job.get("posted")
+        if posted and self.config.max_age_hours > 0:
+            if now - posted > timedelta(hours=self.config.max_age_hours):
+                return False
+        return True
+
+    def run_once(self) -> dict:
+        now = self.now()
+        state = load_state(self.config.state_path)
+        results = self._fetch_all()
+        summary = {"boards": len(self.boards), "failed": 0, "new": 0, "alerted": 0,
+                   "queued": 0, "skipped_no_sponsor": 0, "baselined": 0, "problems": []}
+        by_key = {b.key: b for b in self.boards}
+        candidates: List[Tuple[Board, dict]] = []
+
+        for key, (jobs, error) in results.items():
+            board = by_key[key]
+            entry = state["boards"].setdefault(key, {"seen": {}, "fails": 0, "baseline": False})
+            if error is not None:
+                summary["failed"] += 1
+                entry["fails"] = entry.get("fails", 0) + 1
+                entry["last_error"] = error
+                if entry["fails"] == self.config.fail_alert_after:
+                    summary["problems"].append(f"{board.company} ({key}) failed {entry['fails']} checks in a row: {error}")
+                continue
+            if entry.get("fails", 0) >= self.config.fail_alert_after:
+                logger.info("%s recovered after %s failed checks", key, entry["fails"])
+            entry["fails"] = 0
+            entry.pop("last_error", None)
+            entry["last_ok"] = now.isoformat()
+            seen = entry.setdefault("seen", {})
+            new = [j for j in jobs if j.get("job_id") and j["job_id"] not in seen]
+            stamp = now.isoformat()
+            for job in jobs:
+                if job.get("job_id"):
+                    seen.setdefault(job["job_id"], stamp)
+            current = {j["job_id"] for j in jobs if j.get("job_id")}
+            cutoff = (now - SEEN_RETENTION).isoformat()
+            entry["seen"] = {jid: when for jid, when in seen.items() if jid in current or when >= cutoff}
+            if not entry.get("baseline"):
+                entry["baseline"] = True
+                summary["baselined"] += 1
+                continue
+            summary["new"] += len(new)
+            candidates.extend((board, job) for job in new if self._is_candidate(job, now))
+
+        for board, job in candidates:
+            handled_key = f"{board.company}|{job['job_id']}"
+            if handled_key in state["handled"]:
+                continue
+            event = self._handle(board, job, now, summary)
+            if event.get("alerted"):
+                state["handled"][handled_key] = now.isoformat()
+            _append_event(self.config.events_path, {k: v for k, v in event.items() if k != "pack"})
+
+        cutoff = (now - SEEN_RETENTION).isoformat()
+        state["handled"] = {k: v for k, v in state["handled"].items() if v >= cutoff}
+        for problem in summary["problems"]:
+            self._send("Job watcher problem", problem, {"job_url": "", "ntfy_tags": "warning"})
+        state["last_pass"] = now.isoformat()
+        state["last_summary"] = {k: v for k, v in summary.items() if k != "problems"}
+        if not self.dry_run:
+            save_state(self.config.state_path, state)
+            self._ping_health(summary)
+        return summary
+
+    def _handle(self, board: Board, job: dict, now: datetime, summary: dict) -> dict:
+        event = dict(job)
+        event.update({"company": board.company, "ats": board.ats, "board": board.board,
+                      "seen_at": now.isoformat()})
+        try:
+            description = fetch_description(board, job, self.session)
+        except Exception as exc:
+            logger.warning("No description for %s: %s", job["job_url"], exc)
+            description = ""
+        status, evidence = detect_sponsorship(description)
+        event["sponsorship"] = status
+        event["sponsor_evidence"] = evidence
+        ruled_out = status == SPONSORSHIP_NOT_INCLUDED
+
+        if ruled_out and self.config.skip_ruled_out:
+            summary["skipped_no_sponsor"] += 1
+            event["queue_status"] = "not queued (rules out sponsorship)"
+        elif self.config.sheet_url and self.config.sheet_key:
+            notes = f"FAST {now.strftime('%m-%d %H:%M')}Z {board.company} - {outreach.short_title(job['job_title'])}"
+            if self.dry_run:
+                event["queue_status"] = "dry run, not queued"
+            else:
+                try:
+                    answer = queue_to_sheet(job["job_url"], notes, self.config.sheet_url,
+                                            self.config.sheet_key, self.session)
+                    event["queue_status"] = {
+                        "added": "added to New Jobs row 2",
+                        "queued-already": "already in New Jobs",
+                        "logged": f"already in Applied Jobs ({answer.get('logStatus') or 'logged'})",
+                    }.get(answer.get("status"), str(answer.get("status")))
+                    if answer.get("status") == "added":
+                        summary["queued"] += 1
+                except Exception as exc:
+                    event["queue_status"] = "sheet push failed"
+                    summary["problems"].append(f"Sheet push failed for {board.company} {job['job_url']}: {exc}")
+        else:
+            event["queue_status"] = "not queued (no sheet connector set)"
+
+        if not ruled_out:
+            event["pack"] = outreach.build_pack(event, name=self.config.outreach_name or "",
+                                                pitch=self.config.outreach_pitch or "",
+                                                limit=self.config.note_limit)
+            if self.config.clay_url and not self.dry_run:
+                event["clay"] = outreach.send_to_clay(event, self.config.clay_url,
+                                                      self.config.clay_token, self.config.clay_header)
+
+        title, text = format_alert(event, now)
+        alert_job = {
+            "job_url": job["job_url"],
+            "job_title": job["job_title"],
+            "company": board.company,
+            "ntfy_tags": "warning" if ruled_out else
+                         f"{FAST_TAG},{'queued' if event['queue_status'].startswith('added') else 'notqueued'}",
+        }
+        if event.get("pack"):
+            searches = event["pack"]["searches"]
+            alert_job["ntfy_actions"] = (
+                f"view, Apply, {job['job_url']}; "
+                f"view, Recruiter, {searches['recruiter']}; "
+                f"view, Manager, {searches['hiring_manager']}"
+            )
+        event["alerted"] = self._send(title, text, alert_job)
+        if event["alerted"]:
+            summary["alerted"] += 1
+        return event
+
+    def _ping_health(self, summary: dict) -> None:
+        if not self.config.healthcheck_url:
+            return
+        url = self.config.healthcheck_url.rstrip("/")
+        if summary["failed"] and summary["failed"] == summary["boards"]:
+            url += "/fail"
+        try:
+            self.session.get(url, timeout=10)
+        except Exception as exc:
+            logger.warning("Health-check ping failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# CLI / service loop
+# ---------------------------------------------------------------------------
+def main(argv: Optional[Iterable[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Fast lane for new DS/ML/AI postings")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--once", action="store_true", help="one pass now, even outside the hours window")
+    mode.add_argument("--loop", action="store_true", help="run every FAST_WATCH_INTERVAL_MINUTES inside the hours window")
+    mode.add_argument("--list-boards", action="store_true", help="print the boards that would be watched")
+    parser.add_argument("--dry-run", action="store_true", help="print alerts; send, queue and save nothing")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    config = FastConfig(AlertConfig.load())
+    watcher = FastWatcher(config, dry_run=args.dry_run)
+
+    if args.list_boards:
+        for board in sorted(watcher.boards, key=lambda b: (b.ats, b.board)):
+            print(f"{board.ats:16} {board.board:32} {board.company}")
+        print(f"{len(watcher.boards)} boards")
+        return 0
+    if args.once:
+        print(json.dumps(watcher.run_once(), indent=1))
+        return 0
+
+    logger.info("Fast watch: %s boards every %s min, hours %s %s", len(watcher.boards),
+                config.interval_minutes, sorted(config.hours), config.timezone)
+    while True:
+        started = time.monotonic()
+        if config.in_window(datetime.now(timezone.utc)):
+            try:
+                summary = watcher.run_once()
+                logger.info("Pass: %s", {k: v for k, v in summary.items() if k != "problems"})
+            except Exception as exc:  # keep the service alive; systemd restarts it on a crash anyway
+                logger.exception("Fast-watch pass crashed: %s", exc)
+        time.sleep(max(30.0, config.interval_minutes * 60 - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
