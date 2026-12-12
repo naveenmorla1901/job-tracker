@@ -273,6 +273,8 @@ class FastConfig:
         self.outreach_name = get("OUTREACH_NAME")
         self.outreach_pitch = get("OUTREACH_PITCH")
         self.note_limit = int(get("OUTREACH_NOTE_LIMIT", str(outreach.DEFAULT_NOTE_LIMIT)))
+        self.outreach_tab = get("FAST_WATCH_OUTREACH_TAB", "true").lower() in ("1", "true", "yes")
+        self.repost_days = float(get("FAST_WATCH_REPOST_DAYS", "30"))
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
 
@@ -358,14 +360,16 @@ def _append_event(path: Path, event: dict) -> None:
 # ---------------------------------------------------------------------------
 # Hand-offs
 # ---------------------------------------------------------------------------
-def queue_to_sheet(url: str, notes: str, connector_url: str, key: str, session=requests) -> dict:
-    """Ask the Apps Script connector to add the link at row 2 of "New Jobs".
+def call_connector(action: str, fields: dict, connector_url: str, key: str, session=requests) -> dict:
+    """Call the Apps Script sheet connector (job-apply-extension sheet/connector.gs).
 
     Apps Script answers a POST with a redirect to the result, so follow it with
     a GET (following it as a POST would drop the body). The key stays in the
     body, not in the URL.
     """
-    body = json.dumps({"key": key, "action": "queue", "url": url, "notes": notes})
+    payload = dict(fields)
+    payload.update({"key": key, "action": action})
+    body = json.dumps(payload)
     r = session.post(connector_url, data=body, headers={"Content-Type": "text/plain"},
                      timeout=HTTP_TIMEOUT, allow_redirects=False)
     if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
@@ -378,6 +382,30 @@ def queue_to_sheet(url: str, notes: str, connector_url: str, key: str, session=r
     if not answer.get("ok"):
         raise RuntimeError(f"sheet connector refused: {answer.get('error')}")
     return answer
+
+
+def queue_to_sheet(url: str, notes: str, connector_url: str, key: str, session=requests,
+                   company: str = "", title: str = "") -> dict:
+    """Add the link at row 2 of "New Jobs" (the connector skips links already queued or applied,
+    and with company and title also a repost of a job already in "Applied Jobs")."""
+    return call_connector("queue", {"url": url, "notes": notes, "company": company, "title": title},
+                          connector_url, key, session)
+
+
+def log_outreach(row: dict, connector_url: str, key: str, session=requests) -> dict:
+    """Add the outreach drafts for a job to the sheet's "Outreach" tab (one row per job link)."""
+    return call_connector("outreach", row, connector_url, key, session)
+
+
+_TITLE_NOISE_RE = re.compile(r"[^a-z0-9]+")
+
+
+def repost_key(job: dict) -> str:
+    """Title and location, lower-cased without punctuation or req numbers: a job taken down and
+    posted again under a new id has the same key."""
+    title = outreach.short_title(job.get("job_title") or "").lower()
+    location = (job.get("location") or "").lower()
+    return _TITLE_NOISE_RE.sub(" ", f"{title}|{location}").strip()
 
 
 def _posted_label(posted: Optional[datetime], now: datetime) -> str:
@@ -483,7 +511,8 @@ class FastWatcher:
         state = load_state(self.config.state_path)
         results = self._fetch_all()
         summary = {"boards": len(self.boards), "failed": 0, "new": 0, "alerted": 0,
-                   "queued": 0, "skipped_no_sponsor": 0, "baselined": 0, "problems": []}
+                   "queued": 0, "skipped_no_sponsor": 0, "baselined": 0, "reposts": 0,
+                   "outreach_logged": 0, "problems": []}
         by_key = {b.key: b for b in self.boards}
         candidates: List[Tuple[Board, dict]] = []
 
@@ -511,12 +540,37 @@ class FastWatcher:
             current = {j["job_id"] for j in jobs if j.get("job_id")}
             cutoff = (now - SEEN_RETENTION).isoformat()
             entry["seen"] = {jid: when for jid, when in seen.items() if jid in current or when >= cutoff}
+            # title+location -> [first job id, first seen]; a new id under a known key is a repost
+            titles = entry.setdefault("titles", {})
+            reposts = set()
+            new_ids = {j["job_id"] for j in new}
+            repost_cutoff = (now - timedelta(days=self.config.repost_days)).isoformat()
+            for job in jobs:
+                if not job.get("job_id"):
+                    continue
+                rkey = repost_key(job)
+                known = titles.get(rkey)
+                if known and known[0] != job["job_id"] and job["job_id"] in new_ids and known[1] >= repost_cutoff:
+                    reposts.add(job["job_id"])
+                if not known or known[1] < repost_cutoff:
+                    titles[rkey] = [job["job_id"], stamp]
+            current_keys = {repost_key(j) for j in jobs if j.get("job_id")}
+            entry["titles"] = {k: v for k, v in titles.items() if k in current_keys or v[1] >= repost_cutoff}
             if not entry.get("baseline"):
                 entry["baseline"] = True
                 summary["baselined"] += 1
                 continue
             summary["new"] += len(new)
-            candidates.extend((board, job) for job in new if self._is_candidate(job, now))
+            for job in new:
+                if not self._is_candidate(job, now):
+                    continue
+                if job["job_id"] in reposts:
+                    summary["reposts"] += 1
+                    _append_event(self.config.events_path, {
+                        "kind": "repost", "company": board.company, "board": key, "job_id": job["job_id"],
+                        "job_title": job["job_title"], "job_url": job["job_url"], "seen_at": now.isoformat()})
+                    continue
+                candidates.append((board, job))
 
         for board, job in candidates:
             handled_key = f"{board.company}|{job['job_id']}"
@@ -562,11 +616,14 @@ class FastWatcher:
             else:
                 try:
                     answer = queue_to_sheet(job["job_url"], notes, self.config.sheet_url,
-                                            self.config.sheet_key, self.session)
+                                            self.config.sheet_key, self.session,
+                                            company=board.company, title=job["job_title"])
                     event["queue_status"] = {
                         "added": "added to New Jobs row 2",
                         "queued-already": "already in New Jobs",
                         "logged": f"already in Applied Jobs ({answer.get('logStatus') or 'logged'})",
+                        "logged-similar": f"same role at {board.company} already in Applied Jobs"
+                                          f" ({answer.get('date') or 'earlier'})",
                     }.get(answer.get("status"), str(answer.get("status")))
                     if answer.get("status") == "added":
                         summary["queued"] += 1
@@ -580,7 +637,19 @@ class FastWatcher:
             event["pack"] = outreach.build_pack(event, name=self.config.outreach_name or "",
                                                 pitch=self.config.outreach_pitch or "",
                                                 limit=self.config.note_limit)
-            if self.config.clay_url and not self.dry_run:
+            queued_now = event["queue_status"].startswith("added")
+            if (queued_now and self.config.outreach_tab and self.config.sheet_url
+                    and self.config.sheet_key and not self.dry_run):
+                try:
+                    log_outreach(outreach.sheet_row(event, event["pack"]), self.config.sheet_url,
+                                 self.config.sheet_key, self.session)
+                    event["outreach_logged"] = True
+                    summary["outreach_logged"] += 1
+                except Exception as exc:
+                    # The job is queued and alerted either way; the drafts are also in the alert.
+                    logger.warning("Outreach row not written for %s: %s", job["job_url"], exc)
+                    event["outreach_logged"] = False
+            if self.config.clay_url and not self.dry_run and (queued_now or not self.config.sheet_url):
                 event["clay"] = outreach.send_to_clay(event, self.config.clay_url,
                                                       self.config.clay_token, self.config.clay_header)
 

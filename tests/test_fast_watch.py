@@ -360,3 +360,106 @@ def test_clay_handoff_posts_job_and_reports_failure():
         mod.requests = original
     assert ok is False
     assert calls[0][2] == {"x-clay-webhook-auth": "t"} and calls[0][1]["company"] == "Acme"
+
+
+# --------------------------------------------------------------------- reposts, outreach tab, email draft
+GH_LIST = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+GH_DETAIL = "https://boards-api.greenhouse.io/v1/boards/acme/jobs/"
+SHEET = "https://script.google.com/macros/s/x/exec"
+
+
+def sheet_route(log):
+    def answer(method, url, kwargs):
+        body = json.loads(kwargs["data"])
+        log.append(body)
+        if body["action"] == "queue":
+            return Resp({"ok": True, "status": "added", "row": 2})
+        return Resp({"ok": True, "status": "added"})
+    return answer
+
+
+def test_repost_under_new_id_is_not_alerted_or_queued(tmp_path):
+    routes = {GH_DETAIL: gh_detail("We sponsor visas."),
+              GH_LIST: gh_list((1, "Data Scientist (R-12345)", "Austin, TX"))}
+    session = FakeSession(routes)
+    sent = Sent()
+    watcher(tmp_path, session, sent).run_once()
+    # Same role posted again with a new id and req number; a different city is a new job.
+    routes[GH_LIST] = gh_list((5, "Data Scientist - R-99881", "Austin, TX"),
+                              (6, "Data Scientist (R-12345)", "Remote - US"))
+    summary = watcher(tmp_path, session, sent).run_once()
+    assert summary["reposts"] == 1
+    assert [m[2][0]["job_url"] for m in sent.messages] == ["https://boards.greenhouse.io/acme/jobs/6"]
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert any(e.get("kind") == "repost" and e["job_id"] == "5" for e in events)
+
+
+def test_repost_key_ignores_req_numbers_and_case():
+    a = fast_watch.repost_key({"job_title": "Senior Data Scientist (R-12345)", "location": "Austin, TX"})
+    b = fast_watch.repost_key({"job_title": "senior data scientist - R99881", "location": "austin tx"})
+    assert a == b
+
+
+def test_queued_job_writes_outreach_row_and_passes_company_title(tmp_path):
+    routes = {GH_DETAIL: gh_detail("Visa sponsorship available."),
+              GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    log = []
+    routes[SHEET] = sheet_route(log)
+    session = FakeSession(routes)
+    sent = Sent()
+    values = {"SHEET_CONNECTOR_URL": SHEET, "SHEET_CONNECTOR_KEY": "k", "OUTREACH_NAME": "Sam"}
+    watcher(tmp_path, session, sent, **values).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "Applied Scientist, LLM", "Remote - US"))
+    summary = watcher(tmp_path, session, sent, **values).run_once()
+    assert summary["queued"] == 1 and summary["outreach_logged"] == 1
+    queue, row = log
+    assert queue["action"] == "queue" and queue["company"] == "Acme" and queue["title"] == "Applied Scientist, LLM"
+    assert row["action"] == "outreach" and row["key"] == "k"
+    assert row["url"] == "https://boards.greenhouse.io/acme/jobs/2"
+    assert row["note_recruiter"].startswith("Hi {first},")
+    assert row["email_subject"] == "Applied Scientist, LLM application at Acme"
+    assert row["email_body"].rstrip().endswith("Sam")
+    assert "linkedin.com/search/results/people" in row["recruiter_search"]
+
+
+def test_outreach_row_failure_does_not_block_alert(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+
+    def answer(method, url, kwargs):
+        body = json.loads(kwargs["data"])
+        if body["action"] == "outreach":
+            return Resp({"ok": False, "error": "unknown action"})
+        return Resp({"ok": True, "status": "added"})
+    routes[SHEET] = answer
+    session = FakeSession(routes)
+    sent = Sent()
+    values = {"SHEET_CONNECTOR_URL": SHEET, "SHEET_CONNECTOR_KEY": "k"}
+    watcher(tmp_path, session, sent, **values).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "ML Engineer", "Remote - US"))
+    summary = watcher(tmp_path, session, sent, **values).run_once()
+    assert summary["alerted"] == 1 and summary["outreach_logged"] == 0
+    assert summary["problems"] == []
+
+
+def test_already_applied_similar_role_is_reported_and_not_sent_to_clay(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    clay = []
+    routes[SHEET] = lambda m, u, k: Resp({"ok": True, "status": "logged-similar", "date": "2026-11-30"})
+    routes["https://api.clay.com/"] = lambda m, u, k: clay.append(k) or Resp({})
+    session = FakeSession(routes)
+    sent = Sent()
+    values = {"SHEET_CONNECTOR_URL": SHEET, "SHEET_CONNECTOR_KEY": "k",
+              "CLAY_WEBHOOK_URL": "https://api.clay.com/v3/sources/webhook/x"}
+    watcher(tmp_path, session, sent, **values).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "ML Engineer", "Remote - US"))
+    watcher(tmp_path, session, sent, **values).run_once()
+    assert "same role at Acme already in Applied Jobs (2026-11-30)" in sent.messages[0][1]
+    assert clay == []
+    assert sent.messages[0][2][0]["ntfy_tags"] == "fastjob,notqueued"
+
+
+def test_email_draft_has_placeholder_and_no_digits():
+    email = outreach.draft_email("Acme", "Senior Data Scientist (R-12345)", name="Sam", pitch="data scientist who ships ML")
+    assert email["subject"] == "Senior Data Scientist application at Acme"
+    assert email["body"].startswith("Hi {first},")
+    assert not any(ch.isdigit() for ch in email["body"])

@@ -8,6 +8,7 @@ requests or messages, so the pack is links and drafts for the person to use:
   peers at the company (``people_search_urls``)
 * two connection notes under the configured character limit, one for a
   recruiter and one for a hiring manager or peer (``draft_notes``)
+* a short email draft for when a contact's address is known (``draft_email``)
 * an optional hand-off to a Clay webhook table that finds named contacts
   (``send_to_clay``); Clay writes its results wherever the table is set up to.
 
@@ -32,7 +33,7 @@ HTTP_TIMEOUT = 20
 _SENIORITY_RE = re.compile(
     r"\b(senior|sr\.?|staff|principal|lead|director|head|manager|vp)\b", re.I
 )
-_REQ_SUFFIX_RE = re.compile(r"\s*[\(\[\-–—|,]\s*(?:req|r|jr|job)?\s*#?\d{4,}.*$", re.I)
+_REQ_SUFFIX_RE = re.compile(r"\s*[\(\[\-–—|,]\s*(?:req|r|jr|job)?[\s\-#:]*\d{4,}.*$", re.I)
 
 
 def short_title(title: str) -> str:
@@ -114,6 +115,25 @@ def draft_notes(company: str, title: str, name: str = "", pitch: str = "",
     return {"recruiter": _fit(recruiter, limit), "hiring_manager": _fit(manager, limit)}
 
 
+def draft_email(company: str, title: str, name: str = "", pitch: str = "") -> Dict[str, str]:
+    """A short email to a recruiter or hiring manager, for when an address is known.
+
+    Same rules as the notes: ``{first}`` stays for the contact's first name,
+    and the person sends it themselves.
+    """
+    role = short_title(title)
+    me = f"I'm a {pitch}" if pitch else "My background lines up closely with the role"
+    body = (
+        f"Hi {NAME_PLACEHOLDER},\n\n"
+        f"I applied today for the {role} role at {company}. {me}, and the work in the posting "
+        f"is the kind I want to do next.\n\n"
+        f"If you're the right person for this search, I'd be glad to share more about my "
+        f"recent work or set up a short call. If not, I'd be grateful for a pointer to whoever is.\n\n"
+        f"{name or 'Thanks'}"
+    )
+    return {"subject": f"{role} application at {company}", "body": body}
+
+
 def build_pack(job: dict, name: str = "", pitch: str = "",
                limit: int = DEFAULT_NOTE_LIMIT) -> dict:
     company = job.get("company") or ""
@@ -121,7 +141,25 @@ def build_pack(job: dict, name: str = "", pitch: str = "",
     return {
         "searches": people_search_urls(company, title),
         "notes": draft_notes(company, title, name=name, pitch=pitch, limit=limit),
+        "email": draft_email(company, title, name=name, pitch=pitch),
         "seniority": "senior" if _SENIORITY_RE.search(title) else "entry/mid",
+    }
+
+
+def sheet_row(job: dict, pack: dict) -> Dict[str, str]:
+    """The fields the sheet connector's "outreach" action writes to the Outreach tab."""
+    searches, notes, email = pack["searches"], pack["notes"], pack.get("email") or {}
+    return {
+        "company": job.get("company") or "",
+        "title": job.get("job_title") or "",
+        "url": job.get("job_url") or "",
+        "recruiter_search": searches["recruiter"],
+        "manager_search": searches["hiring_manager"],
+        "team_search": searches["peers"],
+        "note_recruiter": notes["recruiter"],
+        "note_manager": notes["hiring_manager"],
+        "email_subject": email.get("subject", ""),
+        "email_body": email.get("body", ""),
     }
 
 
@@ -156,6 +194,9 @@ def send_to_clay(job: dict, webhook_url: Optional[str], token: Optional[str] = N
         "date_posted": job.get("date_posted"),
         "sponsorship": job.get("sponsorship"),
         "seniority": "senior" if _SENIORITY_RE.search(job.get("job_title") or "") else "entry/mid",
+        # Clay can send its contacts back to the sheet's Outreach row with the
+        # connector's "contacts" action, matched on this link.
+        "sheet_match_url": job.get("job_url"),
     }
     headers = {auth_header: token} if token else {}
     try:
@@ -168,5 +209,5 @@ def send_to_clay(job: dict, webhook_url: Optional[str], token: Optional[str] = N
 
 
 __all__: List[str] = [
-    "build_pack", "draft_notes", "format_pack", "people_search_urls", "send_to_clay", "short_title",
+    "build_pack", "draft_email", "draft_notes", "sheet_row", "format_pack", "people_search_urls", "send_to_clay", "short_title",
 ]

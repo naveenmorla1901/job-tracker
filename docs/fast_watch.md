@@ -69,6 +69,8 @@ The alert channel and title filters are the same as docs/job_alerts.md
 | `OUTREACH_NAME` | empty | Your first name, for the sign-off |
 | `OUTREACH_PITCH` | empty | One plain line about you, e.g. `data scientist who builds ML and LLM products` |
 | `OUTREACH_NOTE_LIMIT` | `290` | Character limit for each note |
+| `FAST_WATCH_OUTREACH_TAB` | `true` | Write each queued job's drafts to the sheet's Outreach tab (needs connector version 3, job-apply-extension PR 2) |
+| `FAST_WATCH_REPOST_DAYS` | `30` | A new id with the same title and location on the same board within this many days counts as a repost and is skipped |
 | `FAST_WATCH_STATE` | `~/.job_tracker/fast_watch_state.json` | Seen jobs, failures, handled keys |
 | `FAST_WATCH_EVENTS` | `~/.job_tracker/fast_watch_events.jsonl` | One line per handled job |
 
@@ -81,3 +83,17 @@ The alert channel and title filters are the same as docs/job_alerts.md
   proxy-paced cycle.
 - A board that fails is retried next pass; after 6 failures in a row you get
   one alert, and another only after it recovers and fails again.
+
+## Dedupe, Outreach tab and Clay contacts
+
+- **Same job, new id.** Each board keeps the title and location of every posting it has shown. A new id under a title and
+  location seen in the last `FAST_WATCH_REPOST_DAYS` days is logged as `repost` in the events file and not alerted or queued.
+- **Already applied.** The queue call sends company and title, and the connector answers `logged-similar` when the same
+  company and role is in "Applied Jobs" from the last 30 days, even under a different link. The alert says so and the job
+  is not sent to Clay.
+- **Outreach tab.** For each job it adds to "New Jobs", the watcher writes one Outreach row: LinkedIn searches, two notes
+  and an email draft, Status `Draft`. You send them and change Status yourself. If that write fails the job is still
+  queued and alerted (the drafts are in the alert too).
+- **Clay contacts.** With the sheet connector set, only jobs newly added to "New Jobs" go to Clay, which saves credits.
+  The payload carries `sheet_match_url`; a Clay HTTP column can post the people it finds back with the connector's
+  `contacts` action (see the job-apply-extension README).
