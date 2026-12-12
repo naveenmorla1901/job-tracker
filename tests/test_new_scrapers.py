@@ -1191,3 +1191,49 @@ def test_tractian_keeps_undated_role_matches(monkeypatch):
 
     assert [job["job_id"] for job in result["AI Engineer"]] == ["job-1"]
     assert result["AI Engineer"][0]["date_posted"] is None
+
+
+def test_cornerstone_fetcher_reads_token_and_filters_titles(monkeypatch):
+    today = datetime.now(timezone.utc).strftime("%m/%d/%Y")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%m/%d/%Y")
+    calls = {}
+
+    class _Page:
+        text = '{"token":"abc.def","cloud":"https://us.api.csod.com/","cultureName":"en-US"}'
+
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, *args, **kwargs):
+        calls["get"] = url
+        return _Page()
+
+    def fake_post(url, json=None, headers=None, **kwargs):
+        calls["post"] = url
+        calls["auth"] = headers["Authorization"]
+        return _FakeResponse({"data": {"totalCount": 3, "requisitions": [
+            {"requisitionId": 11, "postingEffectiveDate": today,
+             "displayJobTitle": "Data Scientist 2 - 20012345",
+             "locations": [{"city": "Columbus", "state": "OH", "country": "US"}],
+             "externalDescription": "<p>Python and SQL</p>"},
+            {"requisitionId": 12, "postingEffectiveDate": today,
+             "displayJobTitle": "Electrician 2", "locations": []},
+            {"requisitionId": 13, "postingEffectiveDate": old,
+             "displayJobTitle": "Data Scientist 1", "locations": []},
+        ]}})
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+    monkeypatch.setattr(ats_boards.requests, "post", fake_post)
+
+    result = ats_boards.fetch_cornerstone_jobs("acme", ["Data Scientist"], days=7)
+
+    assert calls["get"] == "https://acme.csod.com/ux/ats/careersite/1/home"
+    assert calls["post"] == "https://us.api.csod.com/rec-job-search/external/jobs"
+    assert calls["auth"] == "Bearer abc.def"
+    jobs = result["Data Scientist"]
+    assert [job["job_id"] for job in jobs] == ["11"]
+    assert jobs[0]["location"] == "Columbus, OH, US"
+    assert jobs[0]["job_url"] == (
+        "https://acme.csod.com/ux/ats/careersite/1/home/requisition/11?c=acme"
+    )
+    assert jobs[0]["description"] == "Python and SQL"

@@ -1,7 +1,7 @@
 """
 Shared fetchers for public job boards (Ashby, Greenhouse, Gem, Rippling,
 SuccessFactors, TalentBrew, Workable, iCIMS, UKG/UltiPro, Jobvite, Phenom,
-TeamTailor, JazzHR, Comeet).
+TeamTailor, JazzHR, Comeet, Cornerstone).
 Each fetcher returns the project's common job schema grouped by role.
 
 Not a scraper itself: there is no get_ats_boards_jobs, so the scheduler skips it.
@@ -2025,6 +2025,102 @@ def fetch_comeet_jobs(company_uid, token, roles, days=7):
             "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
             "employment_type": posting.get("employment_type") or "N/A",
             "description": description,
+            "_posted": posted,
+        })
+    return _by_role(jobs, roles, days)
+
+
+# --- Cornerstone OnDemand (csod) -------------------------------------------
+# The career site page is a JS shell that embeds a short-lived anonymous token
+# and the regional API host ("cloud"). The job search API returns the whole
+# board, descriptions included, so no detail requests are needed.
+
+_CSOD_PAGE_SIZE = 500
+_CSOD_MAX_PAGES = 4
+_CSOD_TOKEN_RE = re.compile(r'"token"\s*:\s*"([^"]+)"')
+_CSOD_CLOUD_RE = re.compile(r'"cloud"\s*:\s*"(https://[^"]+)"')
+
+
+def _csod_date(value):
+    try:
+        return datetime.strptime(value or "", "%m/%d/%Y").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def fetch_cornerstone_jobs(tenant, roles, days=7, career_site_id=1):
+    """Jobs from a Cornerstone OnDemand career site (tenant.csod.com), grouped by role."""
+    site_url = f"https://{tenant}.csod.com/ux/ats/careersite/{career_site_id}/home"
+    page = requests.get(site_url, params={"c": tenant}, headers=HTML_HEADERS, timeout=30)
+    page.raise_for_status()
+    token = _CSOD_TOKEN_RE.search(page.text)
+    if not token:
+        print(f"Error fetching Cornerstone board {tenant}: no search token on career page")
+        return {role: [] for role in roles}
+    cloud = _CSOD_CLOUD_RE.search(page.text)
+    api = (cloud.group(1) if cloud else "https://us.api.csod.com/").rstrip("/")
+    headers = {
+        **HEADERS,
+        "Authorization": f"Bearer {token.group(1)}",
+        "Content-Type": "application/json",
+    }
+
+    requisitions = []
+    for page_number in range(1, _CSOD_MAX_PAGES + 1):
+        body = {
+            "careerSiteId": career_site_id,
+            "careerSitePageId": career_site_id,
+            "pageNumber": page_number,
+            "pageSize": _CSOD_PAGE_SIZE,
+            "cultureId": 1,
+            "cultureName": "en-US",
+            "searchText": "",
+            "states": [],
+            "countryCodes": [],
+            "cities": [],
+            "placeID": "",
+            "radius": None,
+            "postingsWithinDays": None,
+            "customFieldCheckboxKeys": [],
+            "customFieldDropdowns": [],
+            "customFieldRadios": [],
+        }
+        response = requests.post(
+            f"{api}/rec-job-search/external/jobs", json=body, headers=headers, timeout=30
+        )
+        response.raise_for_status()
+        data = response.json().get("data") or {}
+        rows = data.get("requisitions") or []
+        requisitions.extend(rows)
+        if len(rows) < _CSOD_PAGE_SIZE or len(requisitions) >= (data.get("totalCount") or 0):
+            break
+
+    jobs = []
+    seen = set()
+    for row in requisitions:
+        requisition_id = row.get("requisitionId")
+        if requisition_id is None or requisition_id in seen:
+            continue
+        seen.add(requisition_id)
+        posted = _csod_date(row.get("postingEffectiveDate"))
+        locations = []
+        for loc in row.get("locations") or []:
+            name = ", ".join(
+                part for part in (loc.get("city"), loc.get("state"), loc.get("country")) if part
+            )
+            if name and name not in locations:
+                locations.append(name)
+        jobs.append({
+            "job_title": (row.get("displayJobTitle") or "N/A").strip(),
+            "job_id": str(requisition_id),
+            "location": ("; ".join(locations) if locations else "N/A")[:255],
+            "job_url": (
+                f"https://{tenant}.csod.com/ux/ats/careersite/{career_site_id}"
+                f"/home/requisition/{requisition_id}?c={tenant}"
+            ),
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "N/A",
+            "description": _clean(row.get("externalDescription")),
             "_posted": posted,
         })
     return _by_role(jobs, roles, days)
