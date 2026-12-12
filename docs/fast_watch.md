@@ -71,6 +71,7 @@ The alert channel and title filters are the same as docs/job_alerts.md
 | `OUTREACH_NOTE_LIMIT` | `290` | Character limit for each note |
 | `FAST_WATCH_OUTREACH_TAB` | `true` | Write each queued job's drafts to the sheet's Outreach tab (needs connector version 3, job-apply-extension PR 2) |
 | `FAST_WATCH_REPOST_DAYS` | `30` | A new id with the same title and location on the same board within this many days counts as a repost and is skipped |
+| `FAST_WATCH_DAILY_SUMMARY` | `true` | On the first check of each day, one message with yesterday's counts and any failing boards. No message in the morning means the watcher is not running |
 | `FAST_WATCH_STATE` | `~/.job_tracker/fast_watch_state.json` | Seen jobs, failures, handled keys |
 | `FAST_WATCH_EVENTS` | `~/.job_tracker/fast_watch_events.jsonl` | One line per handled job |
 

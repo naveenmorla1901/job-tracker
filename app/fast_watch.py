@@ -275,15 +275,19 @@ class FastConfig:
         self.note_limit = int(get("OUTREACH_NOTE_LIMIT", str(outreach.DEFAULT_NOTE_LIMIT)))
         self.outreach_tab = get("FAST_WATCH_OUTREACH_TAB", "true").lower() in ("1", "true", "yes")
         self.repost_days = float(get("FAST_WATCH_REPOST_DAYS", "30"))
+        self.daily_summary = get("FAST_WATCH_DAILY_SUMMARY", "true").lower() in ("1", "true", "yes")
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
 
-    def in_window(self, now_utc: datetime) -> bool:
+    def local(self, now_utc: datetime) -> datetime:
         try:
             from zoneinfo import ZoneInfo
-            local = now_utc.astimezone(ZoneInfo(self.timezone))
+            return now_utc.astimezone(ZoneInfo(self.timezone))
         except Exception:
-            local = now_utc
+            return now_utc
+
+    def in_window(self, now_utc: datetime) -> bool:
+        local = self.local(now_utc)
         return local.weekday() in self.days and local.hour in self.hours
 
 
@@ -585,6 +589,7 @@ class FastWatcher:
         state["handled"] = {k: v for k, v in state["handled"].items() if v >= cutoff}
         for problem in summary["problems"]:
             self._send("Job watcher problem", problem, {"job_url": "", "ntfy_tags": "warning"})
+        self._daily(state, summary, now)
         state["last_pass"] = now.isoformat()
         state["last_summary"] = {k: v for k, v in summary.items() if k != "problems"}
         if not self.dry_run:
@@ -672,6 +677,35 @@ class FastWatcher:
         if event["alerted"]:
             summary["alerted"] += 1
         return event
+
+    DAILY_FIELDS = ("new", "alerted", "queued", "skipped_no_sponsor", "reposts", "outreach_logged")
+
+    def _daily(self, state: dict, summary: dict, now: datetime) -> None:
+        """Count each local day; on the first pass of a new day send one summary of the day before.
+
+        The summary doubles as a heartbeat: no summary in the morning means the watcher is not running.
+        """
+        today = self.config.local(now).strftime("%Y-%m-%d")
+        daily = state.setdefault("daily", {})
+        day = daily.setdefault(today, {"passes": 0})
+        day["passes"] += 1
+        for field in self.DAILY_FIELDS:
+            day[field] = day.get(field, 0) + summary.get(field, 0)
+        earlier = sorted(d for d in daily if d < today)
+        if earlier and self.config.daily_summary and not state.get("summary_sent_for") == earlier[-1]:
+            prev = daily[earlier[-1]]
+            failing = sorted(f"{k} ({v.get('fails')})" for k, v in state["boards"].items()
+                             if v.get("fails", 0) >= self.config.fail_alert_after)
+            text = (f"{prev.get('passes', 0)} checks of {summary['boards']} boards. "
+                    f"{prev.get('alerted', 0)} jobs alerted, {prev.get('queued', 0)} added to New Jobs, "
+                    f"{prev.get('skipped_no_sponsor', 0)} skipped for no sponsorship, "
+                    f"{prev.get('reposts', 0)} reposts ignored.")
+            text += (f"\nBoards failing now: {len(failing)}: " + ", ".join(failing[:10])) if failing else \
+                "\nAll boards answering."
+            if self._send(f"Job watcher, {earlier[-1]}", text, {"job_url": "", "ntfy_tags": "fastwatch"}):
+                state["summary_sent_for"] = earlier[-1]
+        for old in earlier[:-7]:
+            daily.pop(old, None)
 
     def _ping_health(self, summary: dict) -> None:
         if not self.config.healthcheck_url:

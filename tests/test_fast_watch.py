@@ -463,3 +463,34 @@ def test_email_draft_has_placeholder_and_no_digits():
     assert email["subject"] == "Senior Data Scientist application at Acme"
     assert email["body"].startswith("Hi {first},")
     assert not any(ch.isdigit() for ch in email["body"])
+
+
+def test_daily_summary_once_on_first_pass_of_new_day(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    session = FakeSession(routes)
+    sent = Sent()
+    day1 = NOW  # 15:00 New York
+    FastWatcher(config(tmp_path), boards=[GH], sender=sent, session=session, now=lambda: day1).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "ML Engineer", "Remote - US"))
+    FastWatcher(config(tmp_path), boards=[GH], sender=sent, session=session, now=lambda: day1).run_once()
+    assert [m[0] for m in sent.messages] == ["New job: ML Engineer at Acme"]
+    day2 = NOW + timedelta(hours=17)  # 08:00 New York next day
+    for _ in range(2):
+        FastWatcher(config(tmp_path), boards=[GH], sender=sent, session=session, now=lambda: day2).run_once()
+    summaries = [m for m in sent.messages if m[0].startswith("Job watcher, ")]
+    assert len(summaries) == 1
+    title, text, jobs = summaries[0]
+    assert title == "Job watcher, 2026-12-11"
+    assert "2 checks of 1 boards. 1 jobs alerted" in text and "All boards answering." in text
+    assert jobs[0]["ntfy_tags"] == "fastwatch"
+
+
+def test_daily_summary_can_be_turned_off(tmp_path):
+    routes = {GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    session = FakeSession(routes)
+    sent = Sent()
+    FastWatcher(config(tmp_path, FAST_WATCH_DAILY_SUMMARY="false"), boards=[GH], sender=sent, session=session,
+                now=lambda: NOW).run_once()
+    FastWatcher(config(tmp_path, FAST_WATCH_DAILY_SUMMARY="false"), boards=[GH], sender=sent, session=session,
+                now=lambda: NOW + timedelta(days=1)).run_once()
+    assert sent.messages == []
