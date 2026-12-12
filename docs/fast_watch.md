@@ -72,6 +72,8 @@ The alert channel and title filters are the same as docs/job_alerts.md
 | `OUTREACH_NOTE_LIMIT` | `290` | Character limit for each note |
 | `FAST_WATCH_OUTREACH_TAB` | `true` | Write each queued job's drafts to the sheet's Outreach tab (needs connector version 3, job-apply-extension PR 2) |
 | `FAST_WATCH_REPOST_DAYS` | `30` | A new id with the same title and location on the same board within this many days counts as a repost and is skipped |
+| `FAST_WATCH_MIN_SCORE` | `0` | Profile match score (config/profile.yaml, 0-100) below which a job alerts as "Low match" and is not queued. The profile's own bar is 55 |
+| `FAST_WATCH_SKIP_EXCLUDED` | `true` | A job your profile excludes (manager titles, clearance, "no sponsorship" wording) alerts as "Low match" and is not queued |
 | `FAST_WATCH_DAILY_SUMMARY` | `true` | On the first check of each day, one message with yesterday's counts and any failing boards. No message in the morning means the watcher is not running |
 | `FAST_WATCH_WORKDAY` | empty (off) | Workday sites to watch too: scraper names, tenants or company names, comma separated, or `all`. Start with your top 10 to 20 |
 | `FAST_WATCH_WORKDAY_EVERY_PASSES` | `4` | Read Workday sites on every Nth check (every 40 min at the default 10) |
@@ -112,3 +114,10 @@ directly from the server, so keep it small: name your top companies in `FAST_WAT
 and watch the daily summary for failing sites. Any board that answers 429 pauses for two hours. Each read asks
 Workday's search for the newest matches to each term (20 per term), so a new posting that ranks below 20 older matches
 for both terms is missed until the regular cycle finds it.
+
+## Priority
+
+Each new job gets a priority: its profile match score (app/matching.py, 0-100) plus 10 when the posting offers
+sponsorship and 10 when it is under 2 hours old (5 under a day). Jobs found in the same check are queued lowest first,
+so the best one sits at row 2 of "New Jobs", where the fast apply run starts. The note reads
+`FAST p87 12-12 15:10Z Company - Title`, and the alert shows the match score and the reason.

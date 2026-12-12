@@ -618,3 +618,62 @@ def test_check_setup_pings_connector_and_flags_gaps(tmp_path):
     session = FakeSession({SHEET: Resp({"ok": False, "error": "bad key"})})
     lines = fast_watch.check_setup(bad, FastWatcher(bad, boards=[GH], sender=Sent(), session=session), session)
     assert sum(l.startswith("PROBLEM") for l in lines) == 2
+
+
+# --------------------------------------------------------------------- priority
+def test_priority_adds_sponsorship_and_freshness():
+    from app.job_signals import SPONSORSHIP_INCLUDED, SPONSORSHIP_NOT_MENTIONED
+    assert fast_watch.priority(70, SPONSORSHIP_INCLUDED, NOW - timedelta(minutes=30), NOW) == 90
+    assert fast_watch.priority(70, SPONSORSHIP_NOT_MENTIONED, NOW - timedelta(hours=5), NOW) == 75
+    assert fast_watch.priority(70, SPONSORSHIP_NOT_MENTIONED, NOW - timedelta(days=2), NOW) == 70
+    assert fast_watch.priority(70, SPONSORSHIP_NOT_MENTIONED, None, NOW) == 70
+
+
+def test_best_match_of_a_pass_is_queued_last_so_it_lands_on_top(tmp_path):
+    def detail(method, url, kwargs):
+        jid = url.rstrip("/").rsplit("/", 1)[-1]
+        text = {"2": "Excel reporting.", "3": "Python, PyTorch, LLM, RAG, AWS, SQL. Visa sponsorship available."}
+        return gh_detail(text.get(jid, ""))
+    routes = {GH_DETAIL: detail, GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    log = []
+    routes[SHEET] = sheet_route(log)
+    session = FakeSession(routes)
+    values = {"SHEET_CONNECTOR_URL": SHEET, "SHEET_CONNECTOR_KEY": "k", "FAST_WATCH_OUTREACH_TAB": "false"}
+    watcher(tmp_path, session, Sent(), **values).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (3, "Machine Learning Engineer", "Remote - US"),
+                              (2, "Data Scientist II", "Austin, TX"))
+    sent = Sent()
+    watcher(tmp_path, session, sent, **values).run_once()
+    queued = [b["url"].rsplit("/", 1)[-1] for b in log if b["action"] == "queue"]
+    assert queued == ["2", "3"]                       # best (3) last, so it is row 2
+    notes = [b["notes"] for b in log if b["action"] == "queue"]
+    assert notes[1].startswith("FAST p") and int(notes[1].split()[1][1:]) > int(notes[0].split()[1][1:])
+    assert "Match " in sent.messages[-1][1]
+
+
+def test_excluded_title_alerts_as_low_match_and_is_not_queued(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    log = []
+    routes[SHEET] = sheet_route(log)
+    session = FakeSession(routes)
+    values = {"SHEET_CONNECTOR_URL": SHEET, "SHEET_CONNECTOR_KEY": "k"}
+    watcher(tmp_path, session, Sent(), **values).run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (4, "Data Science Manager", "Remote - US"))
+    sent = Sent()
+    summary = watcher(tmp_path, session, sent, **values).run_once()
+    assert summary["skipped_low_match"] == 1 and log == []
+    title, text, jobs = sent.messages[0]
+    assert title == "Low match: Data Science Manager at Acme"
+    assert "not queued (excluded title: manager)" in text
+    assert jobs[0]["ntfy_tags"] == "fastjob,lowmatch" and "ntfy_actions" not in jobs[0]
+
+
+def test_min_score_setting(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX"))}
+    session = FakeSession(routes)
+    sent = Sent()
+    watcher(tmp_path, session, sent, FAST_WATCH_MIN_SCORE="99").run_once()
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "ML Engineer", "Remote - US"))
+    summary = watcher(tmp_path, session, sent, FAST_WATCH_MIN_SCORE="99").run_once()
+    assert summary["skipped_low_match"] == 1
+    assert sent.messages[0][0].startswith("Low match: ")

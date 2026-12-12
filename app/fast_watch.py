@@ -51,7 +51,7 @@ import requests
 
 from app import outreach
 from app.alerts import CONFIG_DIR, AlertConfig, build_sender
-from app.job_signals import SPONSORSHIP_NOT_INCLUDED, detect_sponsorship
+from app.job_signals import SPONSORSHIP_INCLUDED, SPONSORSHIP_NOT_INCLUDED, detect_sponsorship
 
 logger = logging.getLogger("job_tracker.fast_watch")
 
@@ -361,6 +361,8 @@ class FastConfig:
         self.workday_search = _split(get("FAST_WATCH_WORKDAY_SEARCH", "data scientist,machine learning"))
         self.workday_workers = max(1, int(get("FAST_WATCH_WORKDAY_WORKERS", "2")))
         self.pause_after_429 = timedelta(minutes=float(get("FAST_WATCH_429_PAUSE_MINUTES", "120")))
+        self.min_score = float(get("FAST_WATCH_MIN_SCORE", "0"))
+        self.skip_excluded = get("FAST_WATCH_SKIP_EXCLUDED", "true").lower() in ("1", "true", "yes")
         self.daily_summary = get("FAST_WATCH_DAILY_SUMMARY", "true").lower() in ("1", "true", "yes")
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
@@ -520,19 +522,33 @@ _SPONSOR_LINE = {
 
 def format_alert(event: dict, now: datetime) -> Tuple[str, str]:
     skip = event["sponsorship"] == SPONSORSHIP_NOT_INCLUDED
-    title = ("Skip (no sponsorship): " if skip else "New job: ") + f"{event['job_title']} at {event['company']}"
+    prefix = "Skip (no sponsorship): " if skip else "Low match: " if event.get("low_match") else "New job: "
+    title = prefix + f"{event['job_title']} at {event['company']}"
     lines = [
         f"{event['location']} · {_posted_label(event.get('posted'), now)}",
         _SPONSOR_LINE.get(event["sponsorship"], ""),
     ]
     if event.get("sponsor_evidence"):
         lines.append(f"\"{event['sponsor_evidence']}\"")
+    match = event.get("match") or {}
+    if match.get("score"):
+        lines.append(f"Match {match['score']}/100, priority {match.get('priority', match['score'])}"
+                     + (f": {match['reason']}" if match.get("reason") else ""))
     lines.append(f"Queue: {event.get('queue_status', 'not queued')}")
     lines.append(event["job_url"])
     if not skip and event.get("pack"):
         lines.append("")
         lines.append(outreach.format_pack(event["pack"]))
     return title, "\n".join(line for line in lines if line is not None)
+
+
+def priority(match_score: int, sponsorship: str, posted: Optional[datetime], now: datetime) -> int:
+    """Profile match (0-100, app/matching.py) plus up to 10 for an offer to sponsor and 10 for freshness."""
+    bonus = 10 if sponsorship == SPONSORSHIP_INCLUDED else 0
+    if posted is not None:
+        age = now - posted
+        bonus += 10 if age <= timedelta(hours=2) else 5 if age <= timedelta(hours=24) else 0
+    return int(match_score) + bonus
 
 
 # ---------------------------------------------------------------------------
@@ -628,7 +644,7 @@ class FastWatcher:
         state = load_state(self.config.state_path)
         results = self._fetch_all(state, now)
         summary = {"boards": len(self.boards), "failed": 0, "new": 0, "alerted": 0,
-                   "queued": 0, "skipped_no_sponsor": 0, "baselined": 0, "reposts": 0,
+                   "queued": 0, "skipped_no_sponsor": 0, "skipped_low_match": 0, "baselined": 0, "reposts": 0,
                    "outreach_logged": 0, "problems": []}
         by_key = {b.key: b for b in self.boards}
         candidates: List[Tuple[Board, dict]] = []
@@ -692,11 +708,17 @@ class FastWatcher:
                     continue
                 candidates.append((board, job))
 
+        # Read each candidate's text and score it first, then handle the lowest priority first:
+        # every queued job goes to row 2, so the best one of this pass ends up on top of New Jobs.
+        scored = []
         for board, job in candidates:
-            handled_key = f"{board.company}|{job['job_id']}"
-            if handled_key in state["handled"]:
+            if f"{board.company}|{job['job_id']}" in state["handled"]:
                 continue
-            event = self._handle(board, job, now, summary)
+            scored.append((board, job) + self._score(board, job, now))
+        scored.sort(key=lambda item: item[3]["priority"])
+        for board, job, description, match in scored:
+            handled_key = f"{board.company}|{job['job_id']}"
+            event = self._handle(board, job, now, summary, description, match)
             entry = state["boards"][board.key]
             tries = entry.setdefault("alert_tries", {})
             if event.get("alerted"):
@@ -725,25 +747,48 @@ class FastWatcher:
             self._ping_health(summary)
         return summary
 
-    def _handle(self, board: Board, job: dict, now: datetime, summary: dict) -> dict:
-        event = dict(job)
-        event.update({"company": board.company, "ats": board.ats, "board": board.board,
-                      "seen_at": now.isoformat()})
+    def _score(self, board: Board, job: dict, now: datetime) -> Tuple[str, dict]:
         try:
             description = fetch_description(board, job, self.session)
         except Exception as exc:
             logger.warning("No description for %s: %s", job["job_url"], exc)
             description = ""
+        status, _ = detect_sponsorship(description)
+        try:
+            from app.matching import get_matcher
+            result = get_matcher().score(job["job_title"], description, job.get("location") or "")
+            match = {"score": result.score, "excluded": result.excluded,
+                     "reason": result.exclusion_reason or "; ".join(result.reasons[:2])}
+        except Exception as exc:  # no profile or a bad one: rank by freshness alone
+            logger.warning("Match scoring unavailable: %s", exc)
+            match = {"score": 0, "excluded": False, "reason": ""}
+        match["priority"] = priority(match["score"], status, job.get("posted"), now)
+        return description, match
+
+    def _handle(self, board: Board, job: dict, now: datetime, summary: dict,
+                description: Optional[str] = None, match: Optional[dict] = None) -> dict:
+        event = dict(job)
+        event.update({"company": board.company, "ats": board.ats, "board": board.board,
+                      "seen_at": now.isoformat()})
+        if description is None:
+            description, match = self._score(board, job, now)
+        match = match or {"score": 0, "excluded": False, "reason": "", "priority": 0}
+        event["match"] = match
         status, evidence = detect_sponsorship(description)
         event["sponsorship"] = status
         event["sponsor_evidence"] = evidence
         ruled_out = status == SPONSORSHIP_NOT_INCLUDED
+        low_match = (match["excluded"] and self.config.skip_excluded) or match["score"] < self.config.min_score
 
         if ruled_out and self.config.skip_ruled_out:
             summary["skipped_no_sponsor"] += 1
             event["queue_status"] = "not queued (rules out sponsorship)"
+        elif low_match:
+            summary["skipped_low_match"] += 1
+            event["queue_status"] = ("not queued (" + (match["reason"] or f"match {match['score']}") + ")")
         elif self.config.sheet_url and self.config.sheet_key:
-            notes = f"FAST {now.strftime('%m-%d %H:%M')}Z {board.company} - {outreach.short_title(job['job_title'])}"
+            notes = (f"FAST p{match['priority']} {now.strftime('%m-%d %H:%M')}Z {board.company} - "
+                     f"{outreach.short_title(job['job_title'])}")
             if self.dry_run:
                 event["queue_status"] = "dry run, not queued"
             else:
@@ -766,7 +811,8 @@ class FastWatcher:
         else:
             event["queue_status"] = "not queued (no sheet connector set)"
 
-        if not ruled_out:
+        event["low_match"] = low_match and not ruled_out
+        if not ruled_out and not low_match:
             event["pack"] = outreach.build_pack(event, name=self.config.outreach_name or "",
                                                 pitch=self.config.outreach_pitch or "",
                                                 limit=self.config.note_limit)
@@ -793,7 +839,7 @@ class FastWatcher:
             "job_url": job["job_url"],
             "job_title": job["job_title"],
             "company": board.company,
-            "ntfy_tags": "warning" if ruled_out else
+            "ntfy_tags": "warning" if ruled_out else f"{FAST_TAG},lowmatch" if event["low_match"] else
                          f"{FAST_TAG},{'queued' if in_queue else 'notqueued'}",
         }
         if event.get("pack"):
@@ -808,7 +854,8 @@ class FastWatcher:
             summary["alerted"] += 1
         return event
 
-    DAILY_FIELDS = ("new", "alerted", "queued", "skipped_no_sponsor", "reposts", "outreach_logged")
+    DAILY_FIELDS = ("new", "alerted", "queued", "skipped_no_sponsor", "skipped_low_match", "reposts",
+                    "outreach_logged")
 
     def _daily(self, state: dict, summary: dict, now: datetime) -> None:
         """Count each local day; on the first pass of a new day send one summary of the day before.
