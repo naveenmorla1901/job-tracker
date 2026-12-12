@@ -242,7 +242,9 @@ def fetch_board(board: Board, session=requests, workday_search: Iterable[str] = 
                 path = p.get("externalPath") or ""
                 if not path:
                     continue
-                job_id = ((p.get("bulletFields") or [None])[0]) or path.rsplit("/", 1)[-1]
+                # the req id after the last "_" of the path (bulletFields can hold a location instead)
+                tail = path.rsplit("/", 1)[-1]
+                job_id = tail.rsplit("_", 1)[-1] if "_" in tail else path
                 job = _job(job_id, p.get("title"), p.get("locationsText"), f"https://{host}/en-US/{site}{path}",
                            parse_posted_on(p.get("postedOn"), now))
                 job["path"] = path

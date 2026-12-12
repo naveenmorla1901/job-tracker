@@ -507,7 +507,7 @@ def wd_list(*jobs):
         assert method == "POST" and kwargs["json"]["limit"] == fast_watch.WORKDAY_PAGE
         return Resp({"total": len(jobs), "jobPostings": [
             {"title": title, "externalPath": f"/job/Austin-TX/{title.replace(' ', '-')}_{rid}",
-             "locationsText": loc, "postedOn": posted, "bulletFields": [rid]}
+             "locationsText": loc, "postedOn": posted, "bulletFields": [loc]}
             for rid, title, loc, posted in jobs]})
     return answer
 
@@ -527,6 +527,13 @@ def test_workday_discovery_and_selection(tmp_path):
 
 def test_real_repo_workday_sites_found():
     assert len(fast_watch.discover_workday_boards()) > 100
+
+
+def test_workday_ids_come_from_the_path_not_bullet_fields():
+    session = FakeSession({WD_JOBS: wd_list(("R1", "Data Scientist", "Remote", "Posted Today"),
+                                            ("R2", "ML Engineer", "Remote", "Posted Today"))})
+    jobs = fast_watch.fetch_board(WD, session, ["data"], NOW)
+    assert sorted(j["job_id"] for j in jobs) == ["R1", "R2"]
 
 
 def test_posted_on_parsing():
