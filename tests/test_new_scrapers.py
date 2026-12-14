@@ -1,4 +1,5 @@
 """Unit tests for the ATS wrappers added for the last Workday-list companies."""
+import json
 from datetime import datetime, timedelta, timezone
 
 from bs4 import BeautifulSoup
@@ -1237,3 +1238,59 @@ def test_cornerstone_fetcher_reads_token_and_filters_titles(monkeypatch):
         "https://acme.csod.com/ux/ats/careersite/1/home/requisition/11?c=acme"
     )
     assert jobs[0]["description"] == "Python and SQL"
+
+
+class _Reply:
+    def __init__(self, payload=None, text=""):
+        self.payload, self.text = payload, text
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.payload
+
+
+def test_adp_fetcher_pages_and_describes_only_matching_titles(monkeypatch):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    listing = [
+        {"itemID": str(n), "requisitionTitle": title, "postDate": today}
+        for n, title in enumerate(["Librarian", "Data Scientist"])
+    ]
+    details = []
+
+    def fake_get(url, params=None, **kwargs):
+        if url == ats_boards._ADP_URL:
+            page = listing[params["$skip"]:params["$skip"] + 1]
+            return _Reply({"jobRequisitions": page, "meta": {"totalNumber": 2}})
+        details.append(url)
+        return _Reply({"requisitionDescription": "<p>Models</p>"})
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    jobs = ats_boards.fetch_adp_jobs("abc", ["Data Scientist"], days=7, cc_id="1_2")["Data Scientist"]
+
+    assert [job["job_id"] for job in jobs] == ["1"]
+    assert jobs[0]["description"] == "Models"
+    assert "cid=abc&lang=en_US&ccId=1_2&jobId=1" in jobs[0]["job_url"]
+    assert details == [ats_boards._ADP_URL + "/1"]
+
+
+def test_paylocity_fetcher_reads_page_data(monkeypatch):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S-05:00")
+    board = json.dumps({"Jobs": [
+        {"JobId": 7, "JobTitle": "Data Scientist", "PublishedDate": today, "LocationName": "Hillside"},
+        {"JobId": 8, "JobTitle": "Data Scientist", "PublishedDate": today, "IsInternal": True},
+    ]})
+
+    def fake_get(url, **kwargs):
+        if "/jobs/All/" in url:
+            return _Reply(text=f"<script>window.pageData = {board};</script>")
+        return _Reply(text='<div class="job-preview-details">Build models</div>')
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    jobs = ats_boards.fetch_paylocity_jobs("abc", ["Data Scientist"], days=7)["Data Scientist"]
+
+    assert [(job["job_id"], job["location"]) for job in jobs] == [("7", "Hillside")]
+    assert jobs[0]["description"] == "Build models"

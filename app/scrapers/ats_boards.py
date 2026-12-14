@@ -251,10 +251,13 @@ def fetch_greenhouse_jobs(board, roles, days=7, program=None, exclude_program=No
     return _by_role(jobs, roles, days)
 
 
-def fetch_lever_jobs(board, roles, days=7):
-    """Jobs from https://jobs.lever.co/<board> grouped by role."""
+def fetch_lever_jobs(board, roles, days=7, api_host="api.lever.co"):
+    """Jobs from https://jobs.lever.co/<board> grouped by role.
+
+    EU-hosted boards (jobs.eu.lever.co) need api_host="api.eu.lever.co".
+    """
     response = requests.get(
-        f"https://api.lever.co/v0/postings/{board}?mode=json",
+        f"https://{api_host}/v0/postings/{board}?mode=json",
         headers=HEADERS,
         timeout=30,
     )
@@ -2123,4 +2126,129 @@ def fetch_cornerstone_jobs(tenant, roles, days=7, career_site_id=1):
             "description": _clean(row.get("externalDescription")),
             "_posted": posted,
         })
+    return _by_role(jobs, roles, days)
+
+
+# --- ADP Workforce Now ------------------------------------------------------
+# The public career-center API lists requisitions newest first, a page at a
+# time; descriptions come from the per-requisition detail call.
+
+_ADP_URL = "https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions"
+
+
+def fetch_adp_jobs(cid, roles, days=7, cc_id=None):
+    """Jobs from an ADP Workforce Now career center grouped by role."""
+    params = {"cid": cid, "lang": "en_US"}
+    if cc_id:
+        params["ccId"] = cc_id
+    postings = []
+    while len(postings) < 1000:
+        response = requests.get(
+            _ADP_URL,
+            params={**params, "$top": 20, "$skip": len(postings)},
+            headers=HEADERS,
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+        page = data.get("jobRequisitions") or []
+        postings.extend(page)
+        if not page or len(postings) >= (data.get("meta") or {}).get("totalNumber", 0):
+            break
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+    jobs, item_ids = [], {}
+    for posting in postings:
+        posted = _parse_iso(posting.get("postDate"))
+        fields = (posting.get("customFieldGroup") or {}).get("stringFields") or []
+        external_id = next(
+            (f.get("stringValue") for f in fields
+             if (f.get("nameCode") or {}).get("codeValue") == "ExternalJobID"),
+            None,
+        ) or posting.get("itemID")
+        locations = [
+            (place.get("nameCode") or {}).get("shortName", "").strip()
+            for place in posting.get("requisitionLocations") or []
+        ]
+        link = {**params, "jobId": external_id}
+        jobs.append({
+            "job_title": posting.get("requisitionTitle", "N/A"),
+            "job_id": posting.get("itemID"),
+            "location": "; ".join(name for name in locations if name) or "N/A",
+            "job_url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?"
+            + "&".join(f"{key}={value}" for key, value in link.items()),
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": (posting.get("workLevelCode") or {}).get("shortName", "N/A"),
+            "description": "N/A",
+            "_posted": posted,
+        })
+        item_ids[jobs[-1]["job_id"]] = posting.get("itemID")
+
+    matchers = [_role_matcher(role) for role in roles]
+    for job in jobs:
+        if not job["_posted"] or job["_posted"].date() < cutoff:
+            continue
+        if not any(matcher(job["job_title"]) for matcher in matchers):
+            continue
+        try:
+            detail = requests.get(
+                f"{_ADP_URL}/{item_ids[job['job_id']]}",
+                params=params,
+                headers=HEADERS,
+                timeout=30,
+            )
+            detail.raise_for_status()
+            description = detail.json().get("requisitionDescription")
+            if description:
+                job["description"] = _clean(description)
+        except (requests.RequestException, ValueError) as exc:
+            print(f"Error fetching ADP detail for {job['job_url']}: {exc}")
+    return _by_role(jobs, roles, days)
+
+
+# --- Paylocity --------------------------------------------------------------
+# A Paylocity job board embeds its openings as window.pageData in the page.
+
+def fetch_paylocity_jobs(board_id, roles, days=7):
+    """Jobs from https://recruiting.paylocity.com/recruiting/jobs/All/<id>."""
+    response = requests.get(
+        f"https://recruiting.paylocity.com/recruiting/jobs/All/{board_id}",
+        headers=HEADERS,
+        timeout=30,
+    )
+    response.raise_for_status()
+    found = re.search(r"window\.pageData\s*=\s*(\{.*?\});\s*</script>", response.text, re.S)
+    if not found:
+        raise RuntimeError(f"Paylocity board {board_id}: no job data in the page")
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+    matchers = [_role_matcher(role) for role in roles]
+    jobs = []
+    for posting in json.loads(found.group(1)).get("Jobs") or []:
+        if posting.get("IsInternal"):
+            continue
+        posted = _parse_iso(posting.get("PublishedDate"))
+        job = {
+            "job_title": posting.get("JobTitle", "N/A"),
+            "job_id": str(posting.get("JobId")),
+            "location": posting.get("LocationName") or "N/A",
+            "job_url": f"https://recruiting.paylocity.com/Recruiting/Jobs/Details/{posting.get('JobId')}",
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "N/A",
+            "description": "N/A",
+            "_posted": posted,
+        }
+        jobs.append(job)
+        if not posted or posted.date() < cutoff:
+            continue
+        if not any(matcher(job["job_title"]) for matcher in matchers):
+            continue
+        try:
+            detail = requests.get(job["job_url"], headers=HEADERS, timeout=30)
+            detail.raise_for_status()
+            body = BeautifulSoup(detail.text, "html.parser").select_one(".job-preview-details")
+            if body:
+                job["description"] = _clean(str(body))
+        except requests.RequestException as exc:
+            print(f"Error fetching Paylocity detail for {job['job_url']}: {exc}")
     return _by_role(jobs, roles, days)
