@@ -6,6 +6,7 @@ import logging
 import re
 import sys
 import time
+import zlib
 from functools import lru_cache, wraps
 from pathlib import Path
 
@@ -33,7 +34,7 @@ logger = logging.getLogger("app.scrapers")
 #     to trip 429s for every tenant.
 _WORKDAY_HOSTS = ("myworkdayjobs.com", "myworkdaysite.com")
 _POSTED_RE = None
-_run_state = {"active": False, "days": None, "pages": {}, "posted": {}, "known": {}}
+_run_state = {"active": False, "days": None, "pages": {}, "posted": {}, "known": {}, "skipped": 0}
 _workday_slots = None
 _workday_rate = 0.0
 _workday_next = None
@@ -94,21 +95,45 @@ _WORKDAY_PROXY_FAILURE_COOLDOWN = float(
 _WORKDAY_PROXY_FAILURE_COOLDOWN_MAX = float(
     os.getenv("WORKDAY_PROXY_FAILURE_COOLDOWN_MAX_SECONDS", "3600")
 )
-# A 429 means "this IP is over budget", so retry the same request on the next
-# proxy instead of dropping that role search. Three different proxies failing
-# means the board itself is throttled, so stop rather than cooling the pool.
+# A 429 means "this IP is over budget for this board", so retry the same request
+# on the next proxy instead of dropping that role search. Three different
+# proxies failing means the board itself is throttled, so stop there.
 _WORKDAY_PROXY_ATTEMPTS = max(
     1, int(os.getenv("WORKDAY_PROXY_ATTEMPTS", "3"))
 )
-# When every proxy is cooling, wait this long for the first one to come back
-# before giving up on that role. Direct egress is what Workday is throttling,
-# so a direct retry only wastes a request and never succeeds.
+# When every proxy is cooling, a request waits this long in total for one to
+# come back before it is reported as skipped. Direct egress is what Workday is
+# throttling, so a direct retry only wastes a request and never succeeds.
 _WORKDAY_PROXY_MAX_WAIT = float(
-    os.getenv("WORKDAY_PROXY_MAX_WAIT_SECONDS", "90")
+    os.getenv("WORKDAY_PROXY_MAX_WAIT_SECONDS", "300")
 )
+# Waiting on a board that itself refused the proxies is worth less: it holds a
+# worker for a site that is likely to refuse again.
+_WORKDAY_HOST_MAX_WAIT = float(
+    os.getenv("WORKDAY_HOST_MAX_WAIT_SECONDS", "90")
+)
+# A 429 parks a proxy only for the board that sent it, so one throttled board
+# cannot empty the pool for all the others. If this many different boards refuse
+# the same proxy with no success in between, the IP itself is throttled and the
+# proxy is parked for every board.
+_WORKDAY_PROXY_HOST_LIMIT = max(
+    1, int(os.getenv("WORKDAY_PROXY_HOST_LIMIT", "3"))
+)
+# Status of a request that was never sent because no proxy was free. It must not
+# be 429 (the site said nothing) or 5xx (scrapers read that as a site outage).
+WORKDAY_SKIPPED_STATUS = 499
 _workday_proxy_blocked_until = {}
 _workday_proxy_strikes = {}
 _workday_proxy_failures = {}
+# Per (proxy, host): local to the worker, because one worker scrapes one board.
+_workday_host_blocked_until = {}
+_workday_host_strikes = {}
+# Boards that refused every attempt of a request get one attempt until they
+# answer again.
+_workday_throttled_hosts = set()
+# Per proxy: hashes of the boards that refused it since its last success.
+_workday_proxy_refusers = {}
+_workday_shared_proxy_hosts = None
 # The scheduler shares these with every worker so a proxy one worker finds
 # throttled is skipped by all of them; otherwise each worker burns a request
 # rediscovering the same 429.
@@ -139,6 +164,10 @@ def set_workday_proxy(value):
     _workday_proxy_strikes.clear()
     _workday_proxy_failures.clear()
     _workday_proxy_auth_failed.clear()
+    _workday_host_blocked_until.clear()
+    _workday_host_strikes.clear()
+    _workday_throttled_hosts.clear()
+    _workday_proxy_refusers.clear()
     _workday_proxy_disabled = False
 
 
@@ -226,11 +255,19 @@ def _workday_proxy_blocked_for(proxy):
     )
 
 
-def _workday_proxy_is_blocked(proxy):
-    return _workday_proxy_blocked_for(proxy) > time.monotonic()
+def _workday_proxy_free_at(proxy, host=None):
+    """When a proxy may next be used, for ``host`` if one is given."""
+    until = _workday_proxy_blocked_for(proxy)
+    if host:
+        until = max(until, _workday_host_blocked_until.get((proxy, host), 0.0))
+    return until
 
 
-def _next_workday_proxy():
+def _workday_proxy_is_blocked(proxy, host=None):
+    return _workday_proxy_free_at(proxy, host) > time.monotonic()
+
+
+def _next_workday_proxy(host=None):
     """Round-robin to the next proxy that is not cooling down."""
     global _workday_proxy_index
     total = len(_WORKDAY_PROXIES)
@@ -239,17 +276,17 @@ def _next_workday_proxy():
     for _ in range(total):
         proxy = _WORKDAY_PROXIES[_workday_proxy_index % total]
         _workday_proxy_index += 1
-        if not _workday_proxy_is_blocked(proxy):
+        if not _workday_proxy_is_blocked(proxy, host):
             return proxy
     return None
 
 
-def _workday_proxy_wait_seconds():
+def _workday_proxy_wait_seconds(host=None):
     """Seconds until the first cooling proxy returns; 0 when none is cooling."""
     now = time.monotonic()
     waits = []
     for proxy in _WORKDAY_PROXIES:
-        until = _workday_proxy_blocked_for(proxy)
+        until = _workday_proxy_free_at(proxy, host)
         if until > now:
             waits.append(until - now)
     return min(waits) if waits else 0.0
@@ -280,6 +317,60 @@ def _note_workday_proxy_rate_limit(proxy):
     _block_workday_proxy(proxy, time.monotonic() + cooldown)
 
 
+def _host_refused_a_proxy(host):
+    """True while some proxy is parked because this board refused it."""
+    now = time.monotonic()
+    return any(
+        until > now
+        for (_, blocked_host), until in _workday_host_blocked_until.items()
+        if blocked_host == host
+    )
+
+
+def _park_workday_proxy_for_host(proxy, host, seconds):
+    _workday_host_blocked_until[(proxy, host)] = time.monotonic() + seconds
+
+
+def _refusing_hosts(proxy):
+    """Board hashes that refused ``proxy`` since it last succeeded."""
+    slot = _workday_proxy_slot(proxy)
+    if slot is not None and _workday_shared_proxy_hosts is not None:
+        start = slot * _WORKDAY_PROXY_HOST_LIMIT
+        return {
+            value
+            for value in _workday_shared_proxy_hosts[start:start + _WORKDAY_PROXY_HOST_LIMIT]
+            if value
+        }
+    return set(_workday_proxy_refusers.get(proxy, ()))
+
+
+def _set_refusing_hosts(proxy, hosts):
+    _workday_proxy_refusers[proxy] = set(hosts)
+    slot = _workday_proxy_slot(proxy)
+    if slot is None or _workday_shared_proxy_hosts is None:
+        return
+    values = sorted(hosts)[:_WORKDAY_PROXY_HOST_LIMIT]
+    values += [0] * (_WORKDAY_PROXY_HOST_LIMIT - len(values))
+    start = slot * _WORKDAY_PROXY_HOST_LIMIT
+    _workday_shared_proxy_hosts[start:start + _WORKDAY_PROXY_HOST_LIMIT] = values
+
+
+def _note_workday_proxy_host_rate_limit(proxy, host):
+    """A board refused a proxy: park that pair, and the proxy if it is the IP."""
+    strikes = _workday_host_strikes.get((proxy, host), 0) + 1
+    _workday_host_strikes[(proxy, host)] = strikes
+    _park_workday_proxy_for_host(
+        proxy,
+        host,
+        min(_WORKDAY_PROXY_COOLDOWN * (2 ** (strikes - 1)), _WORKDAY_PROXY_COOLDOWN_MAX),
+    )
+    refusers = _refusing_hosts(proxy) | {zlib.crc32(host.encode("utf-8")) or 1}
+    if len(refusers) >= _WORKDAY_PROXY_HOST_LIMIT:
+        _note_workday_proxy_rate_limit(proxy)
+        refusers = set()
+    _set_refusing_hosts(proxy, refusers)
+
+
 def _note_workday_proxy_failure(proxy):
     """Take a proxy out of rotation after its tunnel fails."""
     if not proxy:
@@ -297,10 +388,14 @@ def _note_workday_proxy_failure(proxy):
     _block_workday_proxy(proxy, time.monotonic() + cooldown)
 
 
-def _note_workday_proxy_ok(proxy):
+def _note_workday_proxy_ok(proxy, host=None):
     """The proxy reached Workday, so its throttle and tunnel trouble are over."""
     if not proxy:
         return
+    _workday_host_strikes.pop((proxy, host), None)
+    _workday_host_blocked_until.pop((proxy, host), None)
+    _workday_throttled_hosts.discard(host)
+    _set_refusing_hosts(proxy, ())
     _workday_proxy_strikes.pop(proxy, None)
     _workday_proxy_failures.pop(proxy, None)
     slot = _workday_proxy_slot(proxy)
@@ -364,6 +459,7 @@ def set_workday_budget(
     lock=None,
     proxy_until=None,
     proxy_counts=None,
+    proxy_hosts=None,
 ):
     """Pool initializer: cap concurrency and pace Workday requests across workers.
 
@@ -372,18 +468,26 @@ def set_workday_budget(
     which keeps standalone ``verify_scraper.py`` runs and tests unchanged.
 
     ``proxy_until`` and ``proxy_counts`` are optional shared arrays holding each
-    proxy's cooldown deadline and its consecutive 429/tunnel-failure counts. The
-    parent passes them so proxy health is learned once per cycle instead of once
+    proxy's cooldown deadline and its consecutive 429/tunnel-failure counts, and
+    ``proxy_hosts`` the boards that refused it since its last success
+    (``workday_proxy_host_slots()`` integers). The parent passes them so proxy health is learned once per cycle instead of once
     per worker.
     """
     global _workday_slots, _workday_rate, _workday_next, _workday_lock
     global _workday_shared_proxy_until, _workday_shared_proxy_counts
+    global _workday_shared_proxy_hosts
+    _workday_shared_proxy_hosts = proxy_hosts
     _workday_slots = semaphore
     _workday_rate = max(0.0, float(requests_per_second or 0.0))
     _workday_next = next_time
     _workday_lock = lock
     _workday_shared_proxy_until = proxy_until
     _workday_shared_proxy_counts = proxy_counts
+
+
+def workday_proxy_host_slots():
+    """Size of the shared array of boards refusing each proxy."""
+    return len(_WORKDAY_PROXIES) * _WORKDAY_PROXY_HOST_LIMIT
 
 
 def set_workday_slots(semaphore):
@@ -418,12 +522,18 @@ def begin_scraper_run(days_back, known_jobs=None):
     what keeps a 7-proxy pool usable across 278 Workday boards.
     """
     _run_state.update(
-        active=True, days=days_back, pages={}, posted={}, known=known_jobs or {}
+        active=True, days=days_back, pages={}, posted={}, known=known_jobs or {},
+        skipped=0,
     )
 
 
 def end_scraper_run():
-    _run_state.update(active=False, days=None, pages={}, posted={}, known={})
+    _run_state.update(active=False, days=None, pages={}, posted={}, known={}, skipped=0)
+
+
+def workday_skipped_count():
+    """Workday requests of the current run that were never sent (no free proxy)."""
+    return _run_state["skipped"]
 
 
 def _posted_age_days(posted_on):
@@ -560,15 +670,27 @@ def _install_http_retries():
         response.request = request
         return response
 
-    def cooldown_response(request):
+    def local_response(request, status, reason):
         response = requests.Response()
-        response.status_code = 429
-        response._content = b"429 Too Many Requests (Workday host cooling down)"
+        response.status_code = status
+        response.reason = reason
+        response._content = reason.encode("utf-8")
         response.headers["Content-Type"] = "text/plain; charset=utf-8"
         response.encoding = "utf-8"
         response.url = request.url
         response.request = request
         return response
+
+    def cooldown_response(request):
+        return local_response(
+            request, 429, "Too Many Requests (Workday board is throttling us)"
+        )
+
+    def skipped_response(request):
+        _run_state["skipped"] += 1
+        return local_response(
+            request, WORKDAY_SKIPPED_STATUS, "Workday request skipped, no proxy free"
+        )
 
     class ScraperAdapter(HTTPAdapter):
         def send(self, request, **kwargs):
@@ -601,23 +723,36 @@ def _install_http_retries():
                 and not _workday_proxy_disabled
             )
             attempts = _WORKDAY_PROXY_ATTEMPTS if pool_mode else 1
+            if pool_mode and host in _workday_throttled_hosts:
+                attempts = 1
             direct_fallback = False
-            waited_for_proxy = False
+            waited = 0.0
             response = None
+            timed_out = None
             while True:
                 use_pool = pool_mode and not direct_fallback and not _workday_proxy_disabled
-                proxy = _next_workday_proxy() if use_pool else None
+                proxy = _next_workday_proxy(host) if use_pool else None
                 if use_pool and proxy is None:
                     # Every proxy is cooling down. Direct egress is what
-                    # Workday is throttling in the first place, so wait briefly
-                    # for the first free proxy instead of spending a request
-                    # that cannot succeed.
-                    wait = _workday_proxy_wait_seconds()
-                    if not waited_for_proxy and 0 < wait <= _WORKDAY_PROXY_MAX_WAIT:
+                    # Workday is throttling in the first place, so wait for
+                    # the first free proxy instead of spending a request that
+                    # cannot succeed.
+                    wait = _workday_proxy_wait_seconds(host)
+                    refused = _host_refused_a_proxy(host)
+                    limit = _WORKDAY_HOST_MAX_WAIT if refused else _WORKDAY_PROXY_MAX_WAIT
+                    if wait > 0 and waited + wait <= limit:
                         time.sleep(wait)
-                        waited_for_proxy = True
+                        waited += wait
                         continue
-                    return cooldown_response(request)
+                    # Report what actually happened: the site's own answer, a
+                    # timeout, a board that refused us, or nothing sent at all.
+                    if response is not None:
+                        return response
+                    if timed_out is not None:
+                        raise timed_out
+                    if refused:
+                        return cooldown_response(request)
+                    return skipped_response(request)
                 if workday and not use_pool and _workday_is_blocked(host):
                     return cooldown_response(request)
                 if workday:
@@ -652,39 +787,52 @@ def _install_http_retries():
                         _note_workday_proxy_failure(chosen)
                     if attempts <= 0:
                         if pool_mode:
-                            return cooldown_response(request)
+                            return skipped_response(request)
                         direct_fallback = True
                     continue
-                except requests.exceptions.Timeout:
-                    # A hung tunnel should not hold a worker until the OS
-                    # gives up; cool this proxy and try the next one.
+                except requests.exceptions.SSLError:
+                    raise
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                    # requests reports a read timeout with retries disabled as
+                    # a plain ConnectionError, so both are handled here.
                     if chosen is None:
                         raise
                     attempts -= 1
-                    _note_workday_proxy_failure(chosen)
+                    if isinstance(exc, requests.exceptions.ConnectTimeout):
+                        # The tunnel never opened: the proxy is at fault.
+                        _note_workday_proxy_failure(chosen)
+                    else:
+                        # Slow or dropped answer: may be the board, so only
+                        # avoid this pairing for a while.
+                        _park_workday_proxy_for_host(chosen, host, _WORKDAY_PROXY_COOLDOWN)
                     if attempts <= 0:
                         if pool_mode:
-                            return cooldown_response(request)
+                            raise
                         direct_fallback = True
+                    timed_out = exc
                     continue
                 finally:
                     if slots is not None:
                         slots.release()
                 if not (workday and response.status_code == 429):
                     if chosen is not None:
-                        _note_workday_proxy_ok(chosen)
+                        _note_workday_proxy_ok(chosen, host)
                     break
                 if chosen is not None:
                     # One IP is over budget; cool it and retry the same
                     # request on another proxy instead of dropping this role.
-                    _note_workday_proxy_rate_limit(chosen)
+                    if pool_mode:
+                        _note_workday_proxy_host_rate_limit(chosen, host)
+                    else:
+                        _note_workday_proxy_rate_limit(chosen)
                     attempts -= 1
                     if attempts > 0 and not _workday_proxy_disabled:
                         continue
                     if pool_mode:
                         # Three different IPs throttled means the board itself
-                        # is the problem. Report the 429; do not poison the
-                        # host for the healthy proxies that remain.
+                        # is the problem. Report the 429 and probe it with a
+                        # single attempt until it answers again.
+                        _workday_throttled_hosts.add(host)
                         break
                     direct_fallback = True
                     continue

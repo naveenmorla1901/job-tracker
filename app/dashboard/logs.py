@@ -319,6 +319,7 @@ STATUS_LABELS = {
     "partial": "⚠️ Partial",
     "empty": "➖ Empty",
     "unavailable": "🛠️ Unavailable",
+    "skipped": "⏭️ Skipped",
     "failure": "❌ Failure",
     "interrupted": "⏹️ Interrupted",
     "running": "⏳ Running",
@@ -330,6 +331,7 @@ HEALTH_ICONS = {
     "broken": "🔴",
     "stale": "🟠",
     "rate_limited": "🟡",
+    "skipped": "⏭️",
     "degraded": "🟡",
     "unavailable": "🛠️",
     "interrupted": "⏹️",
@@ -427,14 +429,15 @@ def _display_scraper_runs():
         top[0].metric("Healthy", f"{health.get('healthy', 0)} / {registered}",
                       help="Working, or quiet (no new matching postings this week).")
         top[1].metric("Needs attention", health.get("needs_attention", 0),
-                      help="Broken + rate-limited + degraded: failing right now.")
+                      help="Broken + rate-limited + skipped + degraded: failing right now.")
         top[2].metric("🔴 Broken", by_health.get("broken", 0), help=HEALTH_HELP["broken"])
         top[3].metric("🟠 Silent 3+ weeks", by_health.get("stale", 0), help=HEALTH_HELP["stale"])
-        second = st.columns(4)
+        second = st.columns(5)
         second[0].metric("🟡 Rate-limited", by_health.get("rate_limited", 0), help=HEALTH_HELP["rate_limited"])
         second[1].metric("🟡 Degraded", by_health.get("degraded", 0), help=HEALTH_HELP["degraded"])
         second[2].metric("🟢 Working", by_health.get("working", 0), help=HEALTH_HELP["working"])
         second[3].metric("🟢 Quiet", by_health.get("quiet", 0), help=HEALTH_HELP["quiet"])
+        second[4].metric("⏭️ Skipped", by_health.get("skipped", 0), help=HEALTH_HELP["skipped"])
 
         rows = scraper_rows(scrapers, now)
         df = pd.DataFrame(rows)

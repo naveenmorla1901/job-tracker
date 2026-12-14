@@ -35,6 +35,8 @@ from app.scrapers import (
     set_workday_budget,
     workday_job_key,
     workday_proxy_count,
+    workday_proxy_host_slots,
+    workday_skipped_count,
 )
 
 logger = logging.getLogger(__name__)
@@ -906,16 +908,23 @@ class _TeeStdout(io.TextIOBase):
             pass
 
 
-def classify_run(jobs_found, error_lines, unavailable_reason=None):
+def classify_run(jobs_found, error_lines, unavailable_reason=None, skipped=0):
     """Return (status, message) for a finished scraper run.
 
     success      jobs returned and no errors printed
-    partial      jobs returned but some requests errored
+    partial      jobs returned but some requests errored or were skipped
+    skipped      no jobs, and Workday requests were never sent (proxies busy)
     empty        ran cleanly, nothing matched the searched roles
     unavailable  the company's ATS is down; retry on a later cycle
     failure      no jobs and errors printed (blocked, bad URL, API change)
     """
     sample = "\n".join(error_lines[:5])
+    if skipped:
+        note = "{} Workday request(s) skipped: every proxy was cooling down".format(skipped)
+        if jobs_found > 0:
+            return "partial", "{} jobs returned; {}\n{}".format(jobs_found, note, sample).strip()
+        if not unavailable_reason:
+            return "skipped", "{}\n{}".format(note, sample).strip()
     if jobs_found > 0 and not error_lines:
         return "success", None
     if jobs_found > 0:
@@ -1019,6 +1028,7 @@ def fetch_scraper_output(scraper_name, roles, days_back=7, known_jobs=None):
     except Exception as e:
         crash = f"{type(e).__name__}: {e}"
     finally:
+        skipped = workday_skipped_count()
         end_scraper_run()
     output_lines = tee.buffer_text.getvalue().splitlines()
     unavailable_reason = next(
@@ -1038,6 +1048,7 @@ def fetch_scraper_output(scraper_name, roles, days_back=7, known_jobs=None):
         "jobs_data": jobs_data,
         "error_lines": error_lines,
         "unavailable": unavailable_reason,
+        "skipped": skipped,
         "crash": crash,
         "start_time": start_time,
         "end_time": datetime.now(timezone.utc),
@@ -1078,7 +1089,9 @@ def record_scraper_result(result):
         # absence from a clean, complete run. Workday boards are also searched
         # with 7 broad role queries rather than their full catalog, so even a
         # clean run is a sample and absence is never proof a posting closed.
-        run_complete = not error_lines and not result.get("unavailable")
+        run_complete = not (
+            error_lines or result.get("unavailable") or result.get("skipped")
+        )
         trust_absence = run_complete and not is_workday_scraper(scraper_name)
         expired_count = 0
         if active_job_ids and trust_absence:
@@ -1089,7 +1102,10 @@ def record_scraper_result(result):
         global_stats["total_jobs_expired"] += expired_count
 
         status, message = classify_run(
-            total_jobs_found, error_lines, result.get("unavailable")
+            total_jobs_found,
+            error_lines,
+            result.get("unavailable"),
+            result.get("skipped", 0),
         )
         scraper_run.status = status
         scraper_run.error_message = message
@@ -1196,7 +1212,7 @@ def _release_cycle_lock(handle):
         handle.close()
 
 
-def run_all_scrapers(days_back=7):
+def run_all_scrapers(days_back=7, include_workday=True):
     """Run every scraper, several at once, and record each result as it lands.
 
     Only one cycle runs at a time across the whole host: a second caller (cron,
@@ -1227,12 +1243,12 @@ def run_all_scrapers(days_back=7):
         )
         return
     try:
-        _run_scraper_cycle(days_back)
+        _run_scraper_cycle(days_back, include_workday)
     finally:
         _release_cycle_lock(lock)
 
 
-def _run_scraper_cycle(days_back=7):
+def _run_scraper_cycle(days_back=7, include_workday=True):
     """One scraper cycle; the caller holds the cross-process cycle lock."""
     started = datetime.now(timezone.utc)
     reset_global_stats()
@@ -1246,7 +1262,10 @@ def _run_scraper_cycle(days_back=7):
     finally:
         db.close()
 
-    pending = list(get_all_scrapers())
+    pending = [
+        name for name in get_all_scrapers()
+        if include_workday or not is_workday_scraper(name)
+    ]
     total = len(pending)
     workday_total = sum(1 for name in pending if is_workday_scraper(name))
     workers = max(1, int(os.getenv("SCRAPER_WORKERS", "6")))
@@ -1291,6 +1310,11 @@ def _run_scraper_cycle(days_back=7):
             if proxy_count
             else None
         )
+        proxy_hosts = (
+            context.Array("q", workday_proxy_host_slots(), lock=False)
+            if proxy_count
+            else None
+        )
         in_flight = {}
         try:
             # max_tasks_per_child needs Python 3.11+; the OCI host is still 3.8.
@@ -1305,6 +1329,7 @@ def _run_scraper_cycle(days_back=7):
                     workday_lock,
                     proxy_until,
                     proxy_counts,
+                    proxy_hosts,
                 ),
             )
             if sys.version_info >= (3, 11):
@@ -1405,6 +1430,19 @@ def check_for_expired_jobs():
 SCRAPER_SCHEDULE_TZ = os.getenv("SCRAPER_SCHEDULE_TZ", "America/New_York")
 SCRAPER_SCHEDULE_HOURS = os.getenv("SCRAPER_SCHEDULE_HOURS", "4,7,10,13")
 SCRAPER_SCHEDULE_DAYS = os.getenv("SCRAPER_SCHEDULE_DAYS", "mon-fri")
+# A cycle that includes the Workday boards takes hours (shared request budget),
+# so only these hours scrape them; the other triggers run everything else.
+WORKDAY_SCHEDULE_HOURS = os.getenv("WORKDAY_SCHEDULE_HOURS", "4,13")
+
+
+def _split_schedule_hours():
+    """(hours that scrape everything, hours that skip Workday) as cron strings."""
+    hours = [h.strip() for h in SCRAPER_SCHEDULE_HOURS.split(",") if h.strip()]
+    workday = {h.strip() for h in WORKDAY_SCHEDULE_HOURS.split(",")}
+    full = [h for h in hours if h in workday]
+    if not full:  # never drop Workday silently on a misconfigured list
+        return ",".join(hours), ""
+    return ",".join(full), ",".join(h for h in hours if h not in workday)
 
 
 def setup_scheduler():
@@ -1412,24 +1450,31 @@ def setup_scheduler():
     scheduler = BackgroundScheduler(timezone="UTC")
     available_scrapers = get_all_scrapers()
 
+    full_hours, other_hours = _split_schedule_hours()
+
     # Weekday mornings only: postings mostly land during the US workday, so
     # overnight and weekend cycles re-read the same boards and burn the shared
-    # Workday request budget. A cycle takes ~10-50 min; if one overruns the next
-    # trigger is skipped rather than stacked (max_instances=1, coalesce).
-    scheduler.add_job(
-        run_all_scrapers,
-        CronTrigger(
-            day_of_week=SCRAPER_SCHEDULE_DAYS,
-            hour=SCRAPER_SCHEDULE_HOURS,
-            minute=0,
-            timezone=SCRAPER_SCHEDULE_TZ,
-        ),
-        id="run_all_scrapers",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=600,
-    )
+    # Workday request budget. If a cycle overruns the next trigger is skipped
+    # rather than stacked (max_instances=1 per job, plus the cycle lock).
+    cycles = [("run_all_scrapers", full_hours, True)]
+    if other_hours:
+        cycles.append(("run_non_workday_scrapers", other_hours, False))
+    for job_id, hours, include_workday in cycles:
+        scheduler.add_job(
+            run_all_scrapers,
+            CronTrigger(
+                day_of_week=SCRAPER_SCHEDULE_DAYS,
+                hour=hours,
+                minute=0,
+                timezone=SCRAPER_SCHEDULE_TZ,
+            ),
+            kwargs={"include_workday": include_workday},
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600,
+        )
 
     scheduler.add_job(
         check_for_expired_jobs,
@@ -1440,11 +1485,12 @@ def setup_scheduler():
 
     scheduler.start()
     logger.info(
-        "Scheduler started: %s scrapers, %s at %s %s, %s Workday proxies",
+        "Scheduler started: %s scrapers, %s at %s %s (Workday at %s), %s Workday proxies",
         len(available_scrapers),
         SCRAPER_SCHEDULE_DAYS,
         SCRAPER_SCHEDULE_HOURS,
         SCRAPER_SCHEDULE_TZ,
+        full_hours,
         workday_proxy_count(),
     )
 

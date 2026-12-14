@@ -89,13 +89,13 @@ Four main layers:
 
 ### 4. Scheduler (`app/scheduler/jobs.py`)
 - Uses APScheduler `BackgroundScheduler` (UTC)
-- Runs all scrapers on weekdays at 04:00, 07:00, 10:00, and 13:00 America/New_York via `run_all_scrapers()`; an overrunning cycle skips the next trigger
+- Weekdays America/New_York via `run_all_scrapers()`: all scrapers at 04:00 and 13:00 (`WORKDAY_SCHEDULE_HOURS`), non-Workday only at 07:00 and 10:00; an overrunning cycle skips the next trigger
 - `run_all_scrapers` fans scrapers out to a spawn-based process pool (`SCRAPER_WORKERS`, default 10); each worker runs `fetch_scraper_output(name)` (no DB access) and the parent writes results one at a time with `record_scraper_result()`
-- Run status comes from `classify_run()`: success / partial / empty / failure, based on jobs returned and error lines the scraper printed
+- Run status comes from `classify_run()`: success / partial / empty / skipped / failure, based on jobs returned, error lines the scraper printed, and Workday requests never sent because no proxy was free
 - `COMPANY_NAMES` dict maps module name → display name used when writing to DB
 - Workday boards (`is_workday_scraper()`) search 7 broad role queries (`WORKDAY_ROLE_QUERIES`: Data Scientist, ML Engineer, AI Engineer, AI Researcher, Generative AI, LLM Engineer, MLOps Engineer) instead of the 22-role default; Workday caps each search at 20 hits and throttles hard. Other boards keep their full role lists.
 - Workday detail pages already stored in the DB are served from a local cache (`known_jobs`), so only new postings spend proxy requests; `upsert_job()` preserves an existing description when the cached page carries no body.
-- Workday proxies rotate round-robin; a 429 parks that IP with escalating cooldowns (60s doubling to 300s, shared by all workers), and a request waits for the next free proxy instead of falling back to direct egress, which Workday also throttles. `scripts/probe_workday_proxies.py` measures per-proxy recovery.
+- Workday proxies rotate round-robin; a 429 parks that IP for that board's host only (60s doubling to 300s). If 3 different boards refuse one IP with no success in between, it is parked for all boards (shared by all workers). A request waits for the next free proxy instead of falling back to direct egress, which Workday also throttles; if none frees up it is counted as skipped, not reported as a 429. A read timeout rotates to the next proxy. `scripts/probe_workday_proxies.py` measures per-proxy recovery.
 - `app/scrapers/__init__.py` mounts HTTP retries (429/5xx/timeouts) on every https request the scrapers make, plus a default 5s connect / 20s read timeout and proxy rotation for Workday
 - `app/scrapers/ats_boards.py` has shared fetchers for public job-board APIs (Ashby, Greenhouse)
 

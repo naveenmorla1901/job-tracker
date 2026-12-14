@@ -15,6 +15,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 BROKEN = "broken"
 STALE = "stale"
 RATE_LIMITED = "rate_limited"
+SKIPPED = "skipped"
 DEGRADED = "degraded"
 UNAVAILABLE = "unavailable"
 INTERRUPTED = "interrupted"
@@ -24,18 +25,19 @@ RUNNING = "running"
 NEVER_RUN = "never_run"
 
 HEALTH_ORDER = (
-    BROKEN, STALE, RATE_LIMITED, DEGRADED, UNAVAILABLE, INTERRUPTED,
+    BROKEN, STALE, RATE_LIMITED, SKIPPED, DEGRADED, UNAVAILABLE, INTERRUPTED,
     QUIET, WORKING, RUNNING, NEVER_RUN,
 )
 # "Needs attention" is what is failing now. Stale scrapers are listed apart:
 # most are small companies that rarely post DS/ML roles.
-NEEDS_ATTENTION = (BROKEN, RATE_LIMITED, DEGRADED)
+NEEDS_ATTENTION = (BROKEN, RATE_LIMITED, SKIPPED, DEGRADED)
 REVIEW = (STALE,)
 
 HEALTH_LABELS = {
     BROKEN: "Broken",
     STALE: "Silent",
     RATE_LIMITED: "Rate-limited",
+    SKIPPED: "Skipped",
     DEGRADED: "Degraded",
     UNAVAILABLE: "Site down",
     INTERRUPTED: "Interrupted",
@@ -51,6 +53,8 @@ HEALTH_HELP = {
            "Often a small company with no DS/ML openings; sometimes a moved board.",
     RATE_LIMITED: "The site throttled us (HTTP 429). A proxy/pacing problem, "
                   "not a bug in this scraper.",
+    SKIPPED: "Some or all requests were never sent because every Workday proxy "
+             "was cooling down. The site did not refuse anything.",
     DEGRADED: "Returned jobs, but some requests failed (e.g. a few detail pages).",
     UNAVAILABLE: "The company's job site was down; retried next cycle.",
     INTERRUPTED: "The server restarted mid-run; retried next cycle.",
@@ -62,6 +66,7 @@ HEALTH_HELP = {
 
 # Root-cause buckets for error text, checked in order.
 ERROR_KINDS = (
+    ("skipped", ("request(s) skipped", "request skipped")),
     ("rate_limited", ("429", "too many requests")),
     ("worker_crash", ("pool restart limit", "brokenprocesspool", "worker failed",
                       "process in the process pool")),
@@ -77,6 +82,7 @@ ERROR_KINDS = (
 )
 
 ERROR_KIND_LABELS = {
+    "skipped": "Skipped (proxies busy)",
     "rate_limited": "Rate limited (429)",
     "worker_crash": "Worker crashed",
     "not_found": "Page/API not found (404)",
@@ -111,6 +117,8 @@ def first_error_line(message: Optional[str]) -> str:
     lines = [line.strip() for line in (message or "").splitlines() if line.strip()]
     if not lines:
         return ""
+    if "request(s) skipped" in lines[0]:
+        return lines[0][:300]
     for line in lines:
         if line.lower().startswith(("error", "traceback", "httperror", "requests.", "exception")):
             return line[:300]
@@ -156,6 +164,8 @@ def assess(
         return RUNNING, HEALTH_HELP[RUNNING], None
     if status == "success":
         return WORKING, HEALTH_HELP[WORKING], None
+    if status == "skipped" or (status == "partial" and kind == "skipped"):
+        return SKIPPED, detail if status == "skipped" and detail else HEALTH_HELP[SKIPPED], "skipped"
     if status == "partial":
         if kind == "rate_limited":
             return RATE_LIMITED, "Returned jobs, but the site throttled some requests (429).", kind
@@ -220,6 +230,8 @@ def history_line(counts: Dict[str, int]) -> str:
     failed = counts.get("failure", 0)
     if failed:
         parts.append("{} failed".format(failed))
+    if counts.get("skipped"):
+        parts.append("{} skipped".format(counts["skipped"]))
     other = counts.get("unavailable", 0) + counts.get("interrupted", 0)
     if other:
         parts.append("{} other".format(other))

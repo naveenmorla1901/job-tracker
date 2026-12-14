@@ -201,9 +201,13 @@ def test_workday_proxy_pool_stops_after_attempt_limit(monkeypatch):
     # 429 without burning the rest of the pool or trying direct egress.
     assert response.status_code == 429
     assert calls == ["http://p1:1", "http://p2:2"]
-    assert scrapers._workday_proxy_is_blocked("http://p1:1")
-    assert scrapers._workday_proxy_is_blocked("http://p2:2")
-    assert not scrapers._workday_proxy_is_blocked("http://p3:3")
+    host = "acme.wd1.myworkdayjobs.com"
+    assert scrapers._workday_proxy_is_blocked("http://p1:1", host)
+    assert scrapers._workday_proxy_is_blocked("http://p2:2", host)
+    assert not scrapers._workday_proxy_is_blocked("http://p3:3", host)
+    # Parked for this board only: other boards keep the whole pool.
+    assert not scrapers._workday_proxy_is_blocked("http://p1:1")
+    assert not scrapers._workday_proxy_is_blocked("http://p2:2")
     assert not scrapers._workday_is_blocked("acme.wd1.myworkdayjobs.com")
 
 
@@ -478,3 +482,145 @@ def test_unknown_workday_job_detail_still_hits_network(monkeypatch):
     assert calls == [
         "https://acme.wd1.myworkdayjobs.com/en-US/EXT/job/new-role"
     ]
+
+
+# --- per-board parking, skipped requests, read timeouts ---------------------
+
+def _pool(monkeypatch, send, proxies=8):
+    now = [100.0]
+
+    def fake_sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scrapers.time, "sleep", fake_sleep)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    scrapers.set_workday_proxy(
+        ",".join("http://p{0}:{0}".format(n) for n in range(1, proxies + 1))
+    )
+    return now
+
+
+def _get(host, path="a"):
+    url = "https://{}.wd1.myworkdayjobs.com/{}".format(host, path)
+    adapter = requests.Session().get_adapter(url)
+    return adapter.send(requests.Request("GET", url).prepare())
+
+
+def test_one_throttled_board_does_not_drain_the_pool(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _FakeResponse(status_code=429 if "badco" in request.url else 200)
+
+    _pool(monkeypatch, fake_send)
+    bad = [_get("badco", str(n)).status_code for n in range(7)]
+    del calls[:]
+    good = _get("goodco")
+
+    assert set(bad) == {429}
+    assert good.status_code == 200
+    assert len(calls) == 1
+    assert not any(
+        scrapers._workday_proxy_is_blocked(p) for p in scrapers._WORKDAY_PROXIES
+    )
+
+
+def test_throttled_board_gets_single_attempts_until_it_answers(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _FakeResponse(status_code=429)
+
+    _pool(monkeypatch, fake_send)
+    _get("badco", "a")
+    assert len(calls) == 3
+    _get("badco", "b")
+    assert len(calls) == 4
+
+
+def test_proxy_refused_by_several_boards_is_parked_for_all(monkeypatch):
+    def fake_send(self, request, **kwargs):
+        return _FakeResponse(status_code=429)
+
+    _pool(monkeypatch, fake_send, proxies=2)
+    for proxy in scrapers._WORKDAY_PROXIES:
+        for host in ("one", "two"):
+            scrapers._note_workday_proxy_host_rate_limit(proxy, host)
+        assert not scrapers._workday_proxy_is_blocked(proxy)
+        scrapers._note_workday_proxy_host_rate_limit(proxy, "three")
+        assert scrapers._workday_proxy_is_blocked(proxy)
+
+
+def test_refusing_boards_are_shared_between_workers(monkeypatch):
+    _pool(monkeypatch, lambda self, request, **kwargs: _FakeResponse(), proxies=2)
+    hosts = [0] * scrapers.workday_proxy_host_slots()
+    scrapers.set_workday_budget(None, 0.0, None, None, [0.0, 0.0], [0, 0, 0, 0], hosts)
+    try:
+        scrapers._note_workday_proxy_host_rate_limit("http://p1:1", "one")
+        scrapers._note_workday_proxy_host_rate_limit("http://p1:1", "two")
+        scrapers._workday_proxy_refusers.clear()  # a different worker process
+        scrapers._note_workday_proxy_host_rate_limit("http://p1:1", "three")
+        assert scrapers._workday_proxy_is_blocked("http://p1:1")
+        assert not scrapers._workday_proxy_is_blocked("http://p2:2")
+    finally:
+        scrapers.set_workday_budget(None)
+
+
+def test_busy_pool_is_reported_as_skipped_not_429(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _FakeResponse()
+
+    now = _pool(monkeypatch, fake_send, proxies=2)
+    for proxy in scrapers._WORKDAY_PROXIES:
+        scrapers._block_workday_proxy(proxy, now[0] + 3600)
+    scrapers.begin_scraper_run(7)
+    response = _get("goodco")
+
+    assert calls == []
+    assert response.status_code == scrapers.WORKDAY_SKIPPED_STATUS
+    assert scrapers.workday_skipped_count() == 1
+    with pytest.raises(requests.HTTPError, match="request skipped"):
+        response.raise_for_status()
+
+
+def test_request_waits_for_a_parked_pool(monkeypatch):
+    now = _pool(monkeypatch, lambda self, request, **kwargs: _FakeResponse(), proxies=2)
+    for proxy in scrapers._WORKDAY_PROXIES:
+        scrapers._block_workday_proxy(proxy, now[0] + 250)
+
+    assert _get("goodco").status_code == 200
+    assert now[0] >= 350
+
+
+def test_read_timeout_rotates_to_the_next_proxy(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        chosen = kwargs["proxies"]["https"]
+        calls.append(chosen)
+        if chosen == "http://p1:1":
+            # What requests raises for a read timeout with read retries off.
+            raise requests.exceptions.ConnectionError("Read timed out.")
+        return _FakeResponse()
+
+    _pool(monkeypatch, fake_send, proxies=2)
+
+    assert _get("acme").status_code == 200
+    assert calls == ["http://p1:1", "http://p2:2"]
+    assert not scrapers._workday_proxy_is_blocked("http://p1:1")
+
+
+def test_read_timeout_on_every_proxy_raises_the_timeout(monkeypatch):
+    def fake_send(self, request, **kwargs):
+        raise requests.exceptions.ReadTimeout("Read timed out.")
+
+    _pool(monkeypatch, fake_send, proxies=2)
+
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        _get("acme")

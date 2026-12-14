@@ -9,7 +9,7 @@ from app.scheduler import jobs
 def test_run_all_scrapers_skips_when_another_cycle_holds_the_lock(monkeypatch):
     ran = []
     monkeypatch.setattr(jobs, "_acquire_cycle_lock", lambda: None)
-    monkeypatch.setattr(jobs, "_run_scraper_cycle", lambda days: ran.append(days))
+    monkeypatch.setattr(jobs, "_run_scraper_cycle", lambda days, include_workday: ran.append(days))
 
     jobs.run_all_scrapers()
 
@@ -21,7 +21,7 @@ def test_run_all_scrapers_releases_the_lock_when_a_cycle_raises(monkeypatch):
     monkeypatch.setattr(jobs, "_acquire_cycle_lock", lambda: "handle")
     monkeypatch.setattr(jobs, "_release_cycle_lock", released.append)
 
-    def boom(days):
+    def boom(days, include_workday):
         raise RuntimeError("cycle failed")
 
     monkeypatch.setattr(jobs, "_run_scraper_cycle", boom)

@@ -32,9 +32,10 @@ import requests
 
 DEFAULT_BASE_URL = "http://170.9.227.112"
 DEFAULT_ENV_FILE = Path.home() / ".job_tracker" / "dashboard.env"
-PROBLEM_STATUSES = ("partial", "failure", "interrupted", "unavailable")
+PROBLEM_STATUSES = ("partial", "failure", "interrupted", "unavailable", "skipped")
 
 CLUSTERS = (
+    ("proxy_skipped", ("request(s) skipped", "request skipped")),
     ("429_rate_limit", ("429", "too many requests")),
     ("worker_restart_limit", ("pool restart limit exceeded",)),
     ("worker_crash", ("brokenprocesspool", "worker failed", "process in the process pool")),
@@ -285,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     if args.strict and any(
-        item.get("status") in ("partial", "failure") for item in scrapers
+        item.get("status") in ("partial", "failure", "skipped") for item in scrapers
     ):
         return 1
     return 0
