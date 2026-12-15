@@ -15,7 +15,7 @@ from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from dateutil.parser import isoparse
+from dateutil.parser import isoparse, parse as parsedate
 
 from app.role_categories import classify_title
 
@@ -2251,4 +2251,208 @@ def fetch_paylocity_jobs(board_id, roles, days=7):
                 job["description"] = _clean(str(body))
         except requests.RequestException as exc:
             print(f"Error fetching Paylocity detail for {job['job_url']}: {exc}")
+    return _by_role(jobs, roles, days)
+
+
+# --- Avature ----------------------------------------------------------------
+# Avature career sites (jobs.siemens.com, careers.mt.com, ...) list openings at
+# <site>/SearchJobs and show each at .../JobDetail/<slug>/<id>. Their RSS feed
+# returns only the 20 oldest matches, so read the HTML pages instead and fall
+# back to the feed only on sites that render the list with JavaScript.
+
+_AVATURE_GENERIC = re.compile(r"^(learn more|apply|apply now|share.*|view job|read more|details)$", re.I)
+
+
+def _avature_id(href):
+    found = re.search(r"/JobDetail/(?:[^/?#]*/)?(\d+)(?:[/?#]|$)", href)
+    return found.group(1) if found else None
+
+
+def _avature_search(search_url, keyword, max_pages):
+    found = {}
+    for _ in range(max_pages):
+        response = requests.get(
+            search_url,
+            params={"search": keyword, "jobOffset": len(found)},
+            headers=HTML_HEADERS,
+            timeout=30,
+        )
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        before = len(found)
+        for link in soup.find_all("a", href=True):
+            href = link["href"]
+            job_id = _avature_id(href)
+            title = link.get_text(" ", strip=True)
+            if not job_id or href.startswith("mailto:") or not title or _AVATURE_GENERIC.match(title):
+                continue
+            found.setdefault(job_id, {"title": title, "url": urljoin(response.url, href)})
+        if len(found) == before:
+            break
+    if found:
+        return found
+
+    feed = requests.get(
+        search_url.rstrip("/") + "/feed/",
+        params={"search": keyword},
+        headers=HTML_HEADERS,
+        timeout=30,
+    )
+    feed.raise_for_status()
+    for item in re.findall(r"<item>(.*?)</item>", feed.text, re.S):
+        title = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", item, re.S)
+        link = re.search(r"<link>(.*?)</link>", item, re.S)
+        pub = re.search(r"<pubDate>(.*?)</pubDate>", item, re.S)
+        job_id = _avature_id(link.group(1).strip()) if link else None
+        if job_id and title:
+            found.setdefault(job_id, {
+                "title": title.group(1).strip(),
+                "url": link.group(1).strip(),
+                "pub": pub.group(1).strip() if pub else None,
+            })
+    return found
+
+
+def _avature_detail(url):
+    response = requests.get(url, headers=HTML_HEADERS, timeout=30)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    detail = {}
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or "")
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("@type") == "JobPosting":
+            detail["posted"] = _parse_iso(data.get("datePosted"))
+            detail["description"] = data.get("description")
+            places = data.get("jobLocation") or []
+            for place in places if isinstance(places, list) else [places]:
+                address = (place or {}).get("address") or {}
+                parts = [address.get(k) for k in ("addressLocality", "addressRegion", "addressCountry")]
+                text = ", ".join(p for p in parts if isinstance(p, str) and p.strip())
+                if text:
+                    detail["location"] = text
+                    break
+    fields = soup.select(".article__content__view__field")
+    for field in fields:
+        label = field.select_one(".article__content__view__field__label")
+        value = field.select_one(".article__content__view__field__value")
+        if not label or not value:
+            continue
+        name = label.get_text(" ", strip=True).lower()
+        text = value.get_text(" ", strip=True)
+        if not detail.get("posted") and "posted" in name:
+            try:
+                detail["posted"] = parsedate(text).replace(tzinfo=timezone.utc)
+            except (ValueError, OverflowError):
+                pass
+        elif not detail.get("location") and "location" in name and text:
+            detail["location"] = text
+    if not detail.get("location"):
+        places = [p.get_text(" ", strip=True) for p in soup.select(".article__header--locations p")]
+        if any(places):
+            detail["location"] = "; ".join(p for p in places if p)
+    if not detail.get("description") and fields:
+        detail["description"] = " ".join(f.get_text(" ", strip=True) for f in fields)
+    return detail
+
+
+def fetch_avature_jobs(search_url, roles, days=7, max_pages=3):
+    """Jobs from an Avature SearchJobs page (e.g. https://jobs.siemens.com/en_US/externaljobs/SearchJobs)."""
+    candidates = {}
+    for role in roles:
+        keyword = _search_phrase(role) or role
+        try:
+            for job_id, item in _avature_search(search_url, keyword, max_pages).items():
+                candidates.setdefault(job_id, item)
+        except requests.RequestException as exc:
+            print(f"Error fetching {role} jobs: {exc}")
+
+    matchers = [_role_matcher(role) for role in roles]
+    wanted = {k: v for k, v in candidates.items() if any(m(v["title"]) for m in matchers)}
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+
+    def build(job_id, item):
+        posted = None
+        if item.get("pub"):
+            try:
+                posted = parsedate_to_datetime(item["pub"]).astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                posted = None
+            if posted and posted.date() < cutoff:
+                return None
+        try:
+            detail = _avature_detail(item["url"])
+        except requests.RequestException as exc:
+            print(f"Error fetching Avature detail for {item['url']}: {exc}")
+            detail = {}
+        posted = posted or detail.get("posted")
+        # Some sites (Deloitte) put the closing date in datePosted; a date in
+        # the future is not a posting date.
+        if posted and posted > datetime.now(timezone.utc) + timedelta(days=1):
+            posted = None
+        return {
+            "job_title": item["title"],
+            "job_id": job_id,
+            "location": detail.get("location") or "N/A",
+            "job_url": item["url"],
+            "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+            "employment_type": "N/A",
+            "description": _clean(detail.get("description")) if detail.get("description") else "N/A",
+            "_posted": posted,
+        }
+
+    # Few workers: Deloitte's firewall refuses an IP that requests too fast.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [job for job in pool.map(lambda kv: build(*kv), wanted.items()) if job]
+    return _by_role(jobs, roles, days)
+
+
+# --- m-cloud (Jibe/Hodes "cws" WordPress career sites) ------------------------
+# Sites such as careers.clevelandcliffs.com and careers.whitecastle.com load
+# their openings from jobsapi-internal.m-cloud.io; the org id is the "org" in
+# the page's cws_opts.
+
+_MCLOUD_URL = "https://jobsapi-internal.m-cloud.io/api/job"
+
+
+def fetch_mcloud_jobs(org_id, roles, days=7, page_size=100, max_jobs=2000):
+    """Jobs from an m-cloud organization, newest first, grouped by role."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+    jobs = []
+    while len(jobs) < max_jobs:
+        response = requests.get(
+            _MCLOUD_URL,
+            params={
+                "Organization": org_id,
+                "sortfield": "open_date",
+                "sortorder": "descending",
+                "Limit": page_size,
+                "offset": len(jobs) + 1,  # 1-based record offset
+            },
+            headers=HEADERS,
+            timeout=30,
+        )
+        response.raise_for_status()
+        page = response.json().get("queryResult") or []
+        for posting in page:
+            posted = _parse_iso(posting.get("open_date"))
+            place = ", ".join(
+                part for part in (posting.get("primary_city"), posting.get("primary_state"),
+                                  posting.get("primary_country")) if part
+            )
+            jobs.append({
+                "job_title": posting.get("title") or "N/A",
+                "job_id": str(posting.get("ref") or posting.get("id")),
+                "location": place or "N/A",
+                "job_url": posting.get("url") or posting.get("seo_url") or "N/A",
+                "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
+                "employment_type": posting.get("employment_type") or "N/A",
+                "description": _clean(posting.get("description")),
+                "_posted": posted,
+            })
+        oldest = jobs[-1]["_posted"] if jobs else None
+        if len(page) < page_size or (oldest and oldest.date() < cutoff):
+            break
     return _by_role(jobs, roles, days)

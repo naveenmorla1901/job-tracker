@@ -1294,3 +1294,71 @@ def test_paylocity_fetcher_reads_page_data(monkeypatch):
 
     assert [(job["job_id"], job["location"]) for job in jobs] == [("7", "Hillside")]
     assert jobs[0]["description"] == "Build models"
+
+
+def test_avature_fetcher_reads_search_page_and_detail_fields(monkeypatch):
+    today = datetime.now(timezone.utc).strftime("%d-%b-%Y")
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%d-%b-%Y")
+    search_url = "https://jobs.example.com/en_US/careers/SearchJobs"
+    listing = (
+        '<a href="https://jobs.example.com/en_US/careers/JobDetail/Data-Scientist/11">Data Scientist</a>'
+        '<a href="https://jobs.example.com/en_US/careers/JobDetail/Data-Scientist/11">Learn more</a>'
+        '<a href="mailto:?body=https://jobs.example.com/en_US/careers/JobDetail/1/12">Share</a>'
+        '<a href="https://jobs.example.com/en_US/careers/JobDetail/1/12">Senior Data Scientist</a>'
+        '<a href="https://jobs.example.com/en_US/careers/JobDetail/1/13">Payroll Clerk</a>'
+    )
+
+    def field(label, value):
+        return (
+            '<div class="article__content__view__field">'
+            f'<div class="article__content__view__field__label">{label}</div>'
+            f'<div class="article__content__view__field__value">{value}</div></div>'
+        )
+
+    pages = {
+        "/11": field("Posted since", today) + field("Location", "Columbus, OH"),
+        "/12": field("Posted since", old),
+    }
+    detail_urls = []
+
+    def fake_get(url, params=None, **kwargs):
+        if url == search_url:
+            reply = _Reply(text=listing if not params.get("jobOffset") else "")
+            reply.url = url
+            return reply
+        detail_urls.append(url)
+        return _Reply(text=pages[url[url.rindex("/"):]])
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    jobs = ats_boards.fetch_avature_jobs(search_url, ["Data Scientist"], days=7)["Data Scientist"]
+
+    assert [(job["job_id"], job["location"]) for job in jobs] == [("11", "Columbus, OH")]
+    assert jobs[0]["job_url"].endswith("/JobDetail/Data-Scientist/11")
+    assert not any(url.endswith("/13") for url in detail_urls)
+
+
+def test_mcloud_fetcher_pages_until_older_than_window(monkeypatch):
+    now = datetime.now(timezone.utc)
+    stamps = [(now - timedelta(days=d)).strftime("%Y-%m-%dT00:00:00Z") for d in (0, 1, 30)]
+    postings = [
+        {"id": 1, "ref": "R1", "title": "Data Scientist", "open_date": stamps[0],
+         "primary_city": "Columbus", "primary_state": "OH", "url": "https://x/job/1", "description": "<p>Models</p>"},
+        {"id": 2, "ref": "R2", "title": "Crew Member", "open_date": stamps[1], "url": "https://x/job/2"},
+        {"id": 3, "ref": "R3", "title": "Data Scientist", "open_date": stamps[2], "url": "https://x/job/3"},
+    ]
+    offsets = []
+
+    def fake_get(url, params=None, **kwargs):
+        offsets.append(params["offset"])
+        start = params["offset"] - 1
+        return _Reply({"queryResult": postings[start:start + params["Limit"]]})
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    jobs = ats_boards.fetch_mcloud_jobs("9", ["Data Scientist"], days=7, page_size=2)["Data Scientist"]
+
+    assert [(job["job_id"], job["location"], job["description"]) for job in jobs] == [
+        ("R1", "Columbus, OH", "Models")
+    ]
+    assert offsets == [1, 3]
