@@ -119,6 +119,16 @@ _WORKDAY_HOST_MAX_WAIT = float(
 _WORKDAY_PROXY_HOST_LIMIT = max(
     1, int(os.getenv("WORKDAY_PROXY_HOST_LIMIT", "3"))
 )
+# Some Workday data centers throttle an IP for every board they host, not per
+# board: in the 2026-12-14 cycle every wd3 (EU) board failed or came back partial
+# while the same proxies worked on wd1/wd5. For these zones a 429 parks the proxy
+# for every board in the zone (shared by all workers), so the other boards there
+# stop spending requests on an IP the data center has already refused.
+_WORKDAY_SHARED_ZONES = tuple(
+    zone.strip().lower()
+    for zone in os.getenv("WORKDAY_SHARED_THROTTLE_ZONES", "wd3").split(",")
+    if zone.strip()
+)
 # Status of a request that was never sent because no proxy was free. It must not
 # be 429 (the site said nothing) or 5xx (scrapers read that as a site outage).
 WORKDAY_SKIPPED_STATUS = 499
@@ -134,6 +144,10 @@ _workday_throttled_hosts = set()
 # Per proxy: hashes of the boards that refused it since its last success.
 _workday_proxy_refusers = {}
 _workday_shared_proxy_hosts = None
+# Per (proxy, zone) deadline for the zones above; the shared array is laid out
+# zone-major, proxy-minor.
+_workday_zone_blocked_until = {}
+_workday_shared_zone_until = None
 # The scheduler shares these with every worker so a proxy one worker finds
 # throttled is skipped by all of them; otherwise each worker burns a request
 # rediscovering the same 429.
@@ -168,6 +182,7 @@ def set_workday_proxy(value):
     _workday_host_strikes.clear()
     _workday_throttled_hosts.clear()
     _workday_proxy_refusers.clear()
+    _workday_zone_blocked_until.clear()
     _workday_proxy_disabled = False
 
 
@@ -255,11 +270,55 @@ def _workday_proxy_blocked_for(proxy):
     )
 
 
+def _workday_zone(host):
+    """The shared-throttle zone a Workday host belongs to (e.g. "wd3"), or None."""
+    for label in (host or "").lower().split(".")[:-2]:
+        if label in _WORKDAY_SHARED_ZONES:
+            return label
+    return None
+
+
+def _zone_index(proxy, zone):
+    slot = _workday_proxy_slot(proxy)
+    if slot is None or zone not in _WORKDAY_SHARED_ZONES:
+        return None
+    return _WORKDAY_SHARED_ZONES.index(zone) * len(_WORKDAY_PROXIES) + slot
+
+
+def _workday_zone_blocked_for(proxy, zone):
+    until = _workday_zone_blocked_until.get((proxy, zone), 0.0)
+    index = _zone_index(proxy, zone)
+    if index is not None and _workday_shared_zone_until is not None:
+        try:
+            until = max(until, _workday_shared_zone_until[index])
+        except (IndexError, TypeError):
+            pass
+    return until
+
+
+def _set_workday_zone_blocked(proxy, zone, until):
+    _workday_zone_blocked_until[(proxy, zone)] = until
+    index = _zone_index(proxy, zone)
+    if index is not None and _workday_shared_zone_until is not None:
+        try:
+            _workday_shared_zone_until[index] = until
+        except (IndexError, TypeError):
+            pass
+
+
+def workday_zone_slots():
+    """Size of the shared array of per-zone proxy deadlines."""
+    return len(_WORKDAY_PROXIES) * len(_WORKDAY_SHARED_ZONES)
+
+
 def _workday_proxy_free_at(proxy, host=None):
     """When a proxy may next be used, for ``host`` if one is given."""
     until = _workday_proxy_blocked_for(proxy)
     if host:
         until = max(until, _workday_host_blocked_until.get((proxy, host), 0.0))
+        zone = _workday_zone(host)
+        if zone:
+            until = max(until, _workday_zone_blocked_for(proxy, zone))
     return until
 
 
@@ -359,11 +418,15 @@ def _note_workday_proxy_host_rate_limit(proxy, host):
     """A board refused a proxy: park that pair, and the proxy if it is the IP."""
     strikes = _workday_host_strikes.get((proxy, host), 0) + 1
     _workday_host_strikes[(proxy, host)] = strikes
-    _park_workday_proxy_for_host(
-        proxy,
-        host,
-        min(_WORKDAY_PROXY_COOLDOWN * (2 ** (strikes - 1)), _WORKDAY_PROXY_COOLDOWN_MAX),
+    cooldown = min(
+        _WORKDAY_PROXY_COOLDOWN * (2 ** (strikes - 1)), _WORKDAY_PROXY_COOLDOWN_MAX
     )
+    _park_workday_proxy_for_host(proxy, host, cooldown)
+    zone = _workday_zone(host)
+    if zone:
+        until = time.monotonic() + cooldown
+        if until > _workday_zone_blocked_for(proxy, zone):
+            _set_workday_zone_blocked(proxy, zone, until)
     refusers = _refusing_hosts(proxy) | {zlib.crc32(host.encode("utf-8")) or 1}
     if len(refusers) >= _WORKDAY_PROXY_HOST_LIMIT:
         _note_workday_proxy_rate_limit(proxy)
@@ -395,6 +458,9 @@ def _note_workday_proxy_ok(proxy, host=None):
     _workday_host_strikes.pop((proxy, host), None)
     _workday_host_blocked_until.pop((proxy, host), None)
     _workday_throttled_hosts.discard(host)
+    zone = _workday_zone(host)
+    if zone and _workday_zone_blocked_for(proxy, zone):
+        _set_workday_zone_blocked(proxy, zone, 0.0)
     _set_refusing_hosts(proxy, ())
     _workday_proxy_strikes.pop(proxy, None)
     _workday_proxy_failures.pop(proxy, None)
@@ -460,6 +526,7 @@ def set_workday_budget(
     proxy_until=None,
     proxy_counts=None,
     proxy_hosts=None,
+    zone_until=None,
 ):
     """Pool initializer: cap concurrency and pace Workday requests across workers.
 
@@ -470,13 +537,16 @@ def set_workday_budget(
     ``proxy_until`` and ``proxy_counts`` are optional shared arrays holding each
     proxy's cooldown deadline and its consecutive 429/tunnel-failure counts, and
     ``proxy_hosts`` the boards that refused it since its last success
-    (``workday_proxy_host_slots()`` integers). The parent passes them so proxy health is learned once per cycle instead of once
-    per worker.
+    (``workday_proxy_host_slots()`` integers), and ``zone_until`` each proxy's
+    deadline per shared-throttle zone (``workday_zone_slots()`` doubles). The
+    parent passes them so proxy health is learned once per cycle instead of
+    once per worker.
     """
     global _workday_slots, _workday_rate, _workday_next, _workday_lock
     global _workday_shared_proxy_until, _workday_shared_proxy_counts
-    global _workday_shared_proxy_hosts
+    global _workday_shared_proxy_hosts, _workday_shared_zone_until
     _workday_shared_proxy_hosts = proxy_hosts
+    _workday_shared_zone_until = zone_until
     _workday_slots = semaphore
     _workday_rate = max(0.0, float(requests_per_second or 0.0))
     _workday_next = next_time

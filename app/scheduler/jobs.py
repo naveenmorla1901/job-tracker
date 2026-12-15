@@ -36,6 +36,7 @@ from app.scrapers import (
     workday_job_key,
     workday_proxy_count,
     workday_proxy_host_slots,
+    workday_zone_slots,
     workday_skipped_count,
 )
 
@@ -1527,6 +1528,10 @@ def _run_scraper_cycle(days_back=7, include_workday=True):
             if proxy_count
             else None
         )
+        zone_slots = workday_zone_slots()
+        zone_until = (
+            context.Array("d", zone_slots, lock=False) if zone_slots else None
+        )
         in_flight = {}
         try:
             # max_tasks_per_child needs Python 3.11+; the OCI host is still 3.8.
@@ -1542,6 +1547,7 @@ def _run_scraper_cycle(days_back=7, include_workday=True):
                     proxy_until,
                     proxy_counts,
                     proxy_hosts,
+                    zone_until,
                 ),
             )
             if sys.version_info >= (3, 11):

@@ -624,3 +624,48 @@ def test_read_timeout_on_every_proxy_raises_the_timeout(monkeypatch):
 
     with pytest.raises(requests.exceptions.ReadTimeout):
         _get("acme")
+
+
+def _zone_get(host, zone, path="a"):
+    url = "https://{}.{}.myworkdayjobs.com/{}".format(host, zone, path)
+    adapter = requests.Session().get_adapter(url)
+    return adapter.send(requests.Request("GET", url).prepare())
+
+
+def test_wd3_refusal_parks_the_proxy_for_every_wd3_board(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append((request.url.split("/")[2], kwargs["proxies"]["https"]))
+        return _FakeResponse(status_code=429 if "badco" in request.url else 200)
+
+    now = _pool(monkeypatch, fake_send, proxies=3)
+    zones = [0.0] * scrapers.workday_zone_slots()
+    scrapers.set_workday_budget(None, 0.0, None, None, None, None, None, zones)
+    try:
+        assert _zone_get("badco", "wd3").status_code == 429
+        assert len({proxy for _, proxy in calls}) == 3
+        scrapers._workday_zone_blocked_until.clear()  # another worker process
+        scrapers._workday_host_blocked_until.clear()
+        del calls[:]
+
+        # The same proxies still serve boards in other data centers at once...
+        assert _zone_get("otherco", "wd1").status_code == 200
+        assert len(calls) == 1 and now[0] == 100.0
+        # ...but a second EU board waits out the parking instead of asking again.
+        assert _zone_get("otherco", "wd3").status_code == 200
+        assert len(calls) == 2 and now[0] >= 160.0
+    finally:
+        scrapers.set_workday_budget(None)
+
+
+def test_wd3_success_clears_the_zone_parking(monkeypatch):
+    now = _pool(monkeypatch, lambda self, request, **kwargs: _FakeResponse(), proxies=2)
+    scrapers._note_workday_proxy_host_rate_limit("http://p1:1", "badco.wd3.myworkdayjobs.com")
+    assert scrapers._workday_proxy_is_blocked("http://p1:1", "otherco.wd3.myworkdayjobs.com")
+    assert not scrapers._workday_proxy_is_blocked("http://p1:1", "otherco.wd5.myworkdayjobs.com")
+
+    scrapers._note_workday_proxy_ok("http://p1:1", "otherco.wd3.myworkdayjobs.com")
+
+    assert not scrapers._workday_proxy_is_blocked("http://p1:1", "badco2.wd3.myworkdayjobs.com")
+    assert now[0] == 100.0
