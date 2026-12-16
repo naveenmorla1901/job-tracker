@@ -1362,3 +1362,21 @@ def test_mcloud_fetcher_pages_until_older_than_window(monkeypatch):
         ("R1", "Columbus, OH", "Models")
     ]
     assert offsets == [1, 3]
+
+
+def test_phenom_workday_id_reads_the_workday_requisition():
+    from app.scrapers.ats_boards import _phenom_workday_id
+
+    job = {"applyUrl": "https://adobe.wd5.myworkdayjobs.com/external/job/San-Jose/ML-Engineer_R171487-1/apply"}
+    assert _phenom_workday_id(job) == "R171487-1"
+    job = {"applyUrl": "https://statestreet.wd1.myworkdayjobs.com/Global/job/Toronto/Data-Scientist_R-802261/apply/"}
+    assert _phenom_workday_id(job) == "R-802261"
+    assert _phenom_workday_id({"applyUrl": "https://recruiting.ultipro.com/X/JobBoard/abc/"}) is None
+    assert _phenom_workday_id({}) is None
+
+
+def test_alternate_careers_scrapers_bypass_the_workday_pool():
+    from app.scrapers import is_workday_scraper
+
+    for name in ("adobe_careers", "statestreet_careers", "nvidia_careers", "citi_careers"):
+        assert not is_workday_scraper(name)

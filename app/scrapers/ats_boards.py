@@ -1806,8 +1806,35 @@ def _phenom_search(widgets_url, keyword, page_size, offset):
     return data.get("jobs") or [], int(block.get("totalHits") or 0)
 
 
-def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=50, max_pages=4):
-    """Jobs from a Phenom Career Connect site via the public /widgets refineSearch API."""
+_WORKDAY_APPLY_RE = re.compile(r"^https://[^/]+\.myworkday(?:jobs|site)\.com/")
+
+
+def _phenom_workday_id(job):
+    """The Workday requisition id behind a Phenom posting, or None.
+
+    Phenom sites that front Workday carry the Workday apply link. The Workday
+    scrapers store the externalPath suffix after the last "_" as job_id.
+    """
+    apply_url = job.get("applyUrl") or ""
+    if not _WORKDAY_APPLY_RE.match(apply_url):
+        return None
+    path = urlparse(apply_url).path.rstrip("/")
+    if path.endswith("/apply"):
+        path = path[: -len("/apply")]
+    tail = path.split("/")[-1]
+    if "_" in tail:
+        tail = tail.rsplit("_", 1)[-1]
+    return tail or None
+
+
+def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=50,
+                      max_pages=4, workday_ids=False):
+    """Jobs from a Phenom Career Connect site via the public /widgets refineSearch API.
+
+    With ``workday_ids`` a posting whose apply link points at Workday is stored
+    under its Workday requisition id, so it merges with the rows the company's
+    Workday scraper already wrote instead of duplicating them.
+    """
     base_url = base_url.rstrip("/")
     widgets_url = f"{base_url}/widgets"
     locale_path = "/" + locale_path.strip("/")
@@ -1829,7 +1856,8 @@ def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=5
             print(f"Error fetching {role} jobs: {exc}")
 
     normalized = []
-    for job_id, job in candidates.items():
+    for page_id, job in candidates.items():
+        job_id = (_phenom_workday_id(job) if workday_ids else None) or page_id
         posted = _parse_iso(job.get("postedDate") or job.get("dateCreated"))
         location = (
             job.get("cityStateCountry")
@@ -1841,7 +1869,7 @@ def fetch_phenom_jobs(base_url, roles, days=7, locale_path="/us/en", page_size=5
             "job_title": job.get("title") or "N/A",
             "job_id": job_id,
             "location": location,
-            "job_url": f"{base_url}{locale_path}/job/{job_id}",
+            "job_url": f"{base_url}{locale_path}/job/{page_id}",
             "date_posted": posted.strftime("%Y-%m-%d") if posted else None,
             "employment_type": job.get("type") or "N/A",
             "description": _clean(job.get("descriptionTeaser") or "N/A"),
