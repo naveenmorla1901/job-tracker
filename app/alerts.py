@@ -212,7 +212,15 @@ def _ntfy_sender(config: AlertConfig) -> Sender:
     def send(title: str, text: str, jobs: List[dict]) -> None:
         headers = {"Title": title.encode("utf-8"), "Tags": "briefcase"}
         if len(jobs) == 1:
-            headers["Click"] = jobs[0]["job_url"]
+            job = jobs[0]
+            if job.get("job_url"):
+                headers["Click"] = job["job_url"]
+            # The fast watcher tags its messages (a local launcher listens for
+            # "fastjob") and adds Apply / people-search buttons.
+            if job.get("ntfy_tags"):
+                headers["Tags"] = job["ntfy_tags"]
+            if job.get("ntfy_actions"):
+                headers["Actions"] = job["ntfy_actions"].encode("utf-8")
         if token:
             headers["Authorization"] = f"Bearer {token}"
         response = requests.post(
@@ -336,6 +344,14 @@ def find_alert_jobs(db, config: AlertConfig, since: datetime, now: datetime,
     return jobs
 
 
+def _fast_watch_keys(config: AlertConfig) -> set:
+    try:
+        from app.fast_watch import DEFAULT_STATE_FILE, handled_keys
+    except Exception:  # never let the fast lane break the regular alerts
+        return set()
+    return handled_keys(Path(config.get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser())
+
+
 def send_new_job_alerts(db=None, config: Optional[AlertConfig] = None,
                         sender: Optional[Sender] = None, now: Optional[datetime] = None,
                         first_run_since: Optional[datetime] = None) -> int:
@@ -362,7 +378,9 @@ def send_new_job_alerts(db=None, config: Optional[AlertConfig] = None,
             from app.db.database import get_db
             db = next(get_db())
             close_db = True
-        jobs = find_alert_jobs(db, config, since, now, already_sent=state["sent"])
+        # Jobs the fast watcher (app/fast_watch.py) already alerted are not sent again.
+        already_sent = set(state["sent"]) | _fast_watch_keys(config)
+        jobs = find_alert_jobs(db, config, since, now, already_sent=already_sent)
 
         sent_count = 0
         failed = False
