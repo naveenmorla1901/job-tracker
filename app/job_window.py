@@ -5,7 +5,11 @@ days``. A job posted exactly ``days`` ago parses to midnight, which is earlier
 than the current clock time, so the scraper silently drops it. The scheduler
 therefore asks scrapers for one extra day and trims the result by calendar date.
 """
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+
+# Other date shapes seen in career-site feeds when a scraper passes the raw
+# value through (its own formatter failed): US numeric and spelled-out months.
+_EXTRA_FORMATS = ("%m/%d/%Y", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y")
 
 
 def parse_posted_date(value):
@@ -24,7 +28,33 @@ def parse_posted_date(value):
     try:
         return datetime.strptime(text[:10], "%Y-%m-%d").date()
     except ValueError:
-        return None
+        pass
+    for fmt in _EXTRA_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    # Unix timestamps in seconds or milliseconds (Lever-style createdAt).
+    if text.isdigit() and len(text) in (10, 13):
+        seconds = int(text) / (1000 if len(text) == 13 else 1)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).date()
+    return None
+
+
+def resolve_date_posted(value, existing=None, now=None):
+    """The ``date_posted`` to store for a job, as a naive UTC datetime.
+
+    A readable date from the scraper always wins. When the scraper gives no
+    date, or one we can't read, keep what is already stored (``existing``) so
+    an old posting does not look freshly posted on every scrape. A brand-new
+    job with no readable date gets ``now``, the same moment as its first_seen.
+    """
+    posted = parse_posted_date(value)
+    if posted is not None:
+        return datetime.combine(posted, time.min)
+    if existing is not None:
+        return existing
+    return now or datetime.utcnow()
 
 
 def filter_jobs_to_window(jobs_data, days_back, now=None):
