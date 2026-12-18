@@ -10,6 +10,7 @@ import time
 from app.company_aliases import COMPANY_ALIASES
 from app.db.models import Job, Role
 from app.db.database import get_db
+from app.job_window import parse_posted_date, resolve_date_posted
 
 # Set up logger
 logger = logging.getLogger('job_tracker.crud')
@@ -168,12 +169,14 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
         logger.warning(f"Missing job_id for job: {job_data.get('job_title')}. Skipping.")
         return False, None, False
     
-    # Parse date or use current date if invalid
-    try:
-        date_posted = datetime.strptime(job_data.get("date_posted", ""), "%Y-%m-%d")
-    except (ValueError, TypeError):
-        logger.warning(f"Invalid date format: {job_data.get('date_posted')}. Using current date.")
-        date_posted = datetime.utcnow()
+    # A readable posted date is stored as given. A missing or unreadable one
+    # must not become "now" on every scrape, or an old posting keeps looking
+    # brand new: existing rows keep their stored date, new rows use first_seen.
+    now = datetime.utcnow()
+    raw_date = job_data.get("date_posted")
+    date_known = parse_posted_date(raw_date) is not None
+    if not date_known and raw_date not in (None, "", "N/A"):
+        logger.debug(f"Unreadable date_posted {raw_date!r} for job {job_id}; keeping the stored or first-seen date.")
     
     # FIRST, check if job exists by ID to prevent UniqueViolation errors.
     existing_job = safely_get_job_by_id(db, job_id, company)
@@ -194,7 +197,9 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
             existing_job.company = company  # heal rows written under an old alias
             existing_job.location = job_data.get("location", existing_job.location)
             existing_job.job_url = job_data.get("job_url", existing_job.job_url)
-            existing_job.date_posted = date_posted
+            existing_job.date_posted = resolve_date_posted(
+                raw_date, existing_job.date_posted or existing_job.first_seen, now
+            )
             existing_job.employment_type = job_data.get("employment_type", existing_job.employment_type)
             new_description = job_data.get("description")
             # Cached Workday detail pages carry no description; keep the copy
@@ -240,30 +245,33 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
                 location=job_data.get("location", ""),
                 job_url=job_data.get("job_url", ""),
                 company=company,
-                date_posted=date_posted,
+                date_posted=resolve_date_posted(raw_date, None, now),
                 employment_type=job_data.get("employment_type", ""),
                 description=job_data.get("description", ""),
-                first_seen=datetime.utcnow(),
-                last_updated=datetime.utcnow(),
+                first_seen=now,
+                last_updated=now,
                 is_active=True,
                 raw_data=job_data
             )
             
             # On conflict, update the record. Conflict target is the per-company
             # unique key, not job_id alone: two companies can both post R12345.
+            update_values = {
+                'job_title': job_data.get("job_title", ""),
+                'location': job_data.get("location", ""),
+                'job_url': job_data.get("job_url", ""),
+                'employment_type': job_data.get("employment_type", ""),
+                'description': job_data.get("description", ""),
+                'last_updated': now,
+                'is_active': True,
+                'raw_data': job_data
+            }
+            # Only overwrite the stored date with one we could actually read.
+            if date_known:
+                update_values['date_posted'] = resolve_date_posted(raw_date, None, now)
             stmt = stmt.on_conflict_do_update(
                 index_elements=['job_id', 'company'],
-                set_={
-                    'job_title': job_data.get("job_title", ""),
-                    'location': job_data.get("location", ""),
-                    'job_url': job_data.get("job_url", ""),
-                    'date_posted': date_posted,
-                    'employment_type': job_data.get("employment_type", ""),
-                    'description': job_data.get("description", ""),
-                    'last_updated': datetime.utcnow(),
-                    'is_active': True,
-                    'raw_data': job_data
-                },
+                set_=update_values,
             )
             
             # Execute the statement
