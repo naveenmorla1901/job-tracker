@@ -376,9 +376,13 @@ def fetch_smartrecruiters_jobs(company, roles, days=7):
     return _by_role(jobs, roles, days)
 
 
+# The public board API. ats.rippling.com/api/v1/board/... now answers 403.
+_RIPPLING_API = "https://api.rippling.com/platform/api/ats/v1/board"
+
+
 def _rippling_detail(board, posting):
     response = requests.get(
-        f"https://ats.rippling.com/api/v1/board/{board}/jobs/{posting['uuid']}",
+        f"{_RIPPLING_API}/{board}/jobs/{posting['uuid']}",
         headers=HEADERS, timeout=30,
     )
     response.raise_for_status()
@@ -388,7 +392,7 @@ def _rippling_detail(board, posting):
 def fetch_rippling_jobs(board, roles, days=7):
     """Jobs from https://ats.rippling.com/<board>/jobs grouped by role."""
     response = requests.get(
-        f"https://ats.rippling.com/api/v1/board/{board}/jobs",
+        f"{_RIPPLING_API}/{board}/jobs",
         headers=HEADERS, timeout=30,
     )
     response.raise_for_status()

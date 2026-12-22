@@ -5,7 +5,8 @@ Alembic is intentionally not used here: the repository has several independent
 migration heads, and this script runs on every deploy. Every step is safe to
 repeat and is a no-op once the schema is current.
 
-Current change: ``jobs.job_id`` used to be globally unique, which made two
+Changes: ``jobs.location`` is TEXT (long multi-site lists did not fit in
+VARCHAR(255) and the job was dropped), and ``jobs.job_id`` used to be globally unique, which made two
 companies posting the same numeric requisition ID (for example ``R13950``)
 collide. Uniqueness is now per company via ``uix_job_company``.
 """
@@ -76,6 +77,24 @@ def _ensure_company_unique_constraint(connection, dialect, unique_constraints):
     print("Added uix_job_company (job_id, company).")
 
 
+def _widen_job_location(engine: Engine) -> None:
+    """Turn a legacy VARCHAR(255) jobs.location into TEXT."""
+    if engine.dialect.name != "postgresql":
+        # SQLite ignores VARCHAR lengths and cannot alter a column type.
+        return
+
+    columns = {c["name"]: c for c in inspect(engine).get_columns("jobs")}
+    if getattr(columns["location"]["type"], "length", None) is None:
+        return
+
+    with engine.begin() as connection:
+        # The services are still running during a deploy. Give up rather than
+        # queue behind a long transaction and block every other query.
+        connection.execute(text("SET LOCAL lock_timeout = '15s'"))
+        connection.execute(text("ALTER TABLE jobs ALTER COLUMN location TYPE TEXT"))
+    print("Widened jobs.location to TEXT.")
+
+
 def sync_schema(engine: Engine) -> None:
     """Bring an existing database up to the schema the models expect."""
     Base.metadata.create_all(bind=engine)
@@ -100,6 +119,8 @@ def sync_schema(engine: Engine) -> None:
             _relax_job_id_index(connection, is_constraint=False)
 
         _ensure_company_unique_constraint(connection, dialect, unique_constraints)
+
+    _widen_job_location(engine)
 
 
 def run_migration_update():

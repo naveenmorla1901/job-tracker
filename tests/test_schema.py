@@ -1,8 +1,11 @@
 """Tests for the idempotent schema sync used at deploy time."""
-from sqlalchemy import create_engine, inspect, text
+from unittest.mock import MagicMock, patch
+
+import pytest
+from sqlalchemy import String, Text, create_engine, inspect, text
 
 from app.db.models import Base
-from update_db import sync_schema
+from update_db import _widen_job_location, sync_schema
 
 
 def _engine():
@@ -67,3 +70,24 @@ def test_job_ids_can_repeat_across_companies_after_sync():
             text("SELECT COUNT(*) FROM jobs WHERE job_id = 'R13950'")
         ).scalar_one()
     assert count == 2
+
+
+def test_job_location_has_no_length_limit():
+    assert isinstance(Base.metadata.tables["jobs"].c.location.type, Text)
+    assert Base.metadata.tables["jobs"].c.location.type.length is None
+
+
+@pytest.mark.parametrize("column_type, expected", [(String(255), True), (Text(), False)])
+def test_widen_job_location_only_alters_a_limited_column(column_type, expected):
+    engine = MagicMock()
+    engine.dialect.name = "postgresql"
+    connection = engine.begin.return_value.__enter__.return_value
+
+    with patch("update_db.inspect") as fake_inspect:
+        fake_inspect.return_value.get_columns.return_value = [
+            {"name": "location", "type": column_type}
+        ]
+        _widen_job_location(engine)
+
+    statements = [str(c.args[0]) for c in connection.execute.call_args_list]
+    assert ("ALTER TABLE jobs ALTER COLUMN location TYPE TEXT" in statements) is expected

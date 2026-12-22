@@ -1380,3 +1380,43 @@ def test_alternate_careers_scrapers_bypass_the_workday_pool():
 
     for name in ("adobe_careers", "statestreet_careers", "nvidia_careers", "citi_careers"):
         assert not is_workday_scraper(name)
+
+
+def test_rippling_uses_public_api_and_keeps_seven_day_window(monkeypatch):
+    api = "https://api.rippling.com/platform/api/ats/v1/board/acme/jobs"
+    now = datetime.now(timezone.utc)
+    ages = {"new": 0, "edge": 7, "old": 8}
+    # The list repeats a posting once per work location and carries no date.
+    listing = [{"uuid": uuid, "name": "Data Scientist"} for uuid in ["new", "new", "edge", "old"]]
+    requested = []
+
+    def fake_get(url, **kwargs):
+        requested.append(url)
+        if url == api:
+            return _FakeResponse(listing)
+        uuid = url.rsplit("/", 1)[-1]
+        return _FakeResponse({
+            "uuid": uuid,
+            "name": "Data Scientist",
+            "createdOn": (now - timedelta(days=ages[uuid])).isoformat(),
+            "workLocations": ["Austin, TX", "Remote (US)"],
+            "employmentType": {"label": "SALARIED_FT", "id": "Salaried, Full-Time"},
+            "description": {"company": "<p>About us.</p>", "role": "<p>Build models.</p>"},
+            "url": f"https://ats.rippling.com/acme/jobs/{uuid}",
+        })
+
+    monkeypatch.setattr(ats_boards.requests, "get", fake_get)
+
+    jobs = ats_boards.fetch_rippling_jobs("acme", ["Data Scientist"], days=7)["Data Scientist"]
+
+    assert sorted(requested) == [api, f"{api}/edge", f"{api}/new", f"{api}/old"]
+    assert [job["job_id"] for job in jobs] == ["new", "edge"]
+    assert jobs[0] == {
+        "job_title": "Data Scientist",
+        "job_id": "new",
+        "location": "Austin, TX, Remote (US)",
+        "job_url": "https://ats.rippling.com/acme/jobs/new",
+        "date_posted": now.strftime("%Y-%m-%d"),
+        "employment_type": "Salaried, Full-Time",
+        "description": "About us. Build models.",
+    }

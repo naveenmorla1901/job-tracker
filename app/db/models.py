@@ -35,7 +35,8 @@ class Job(Base):
     # uix_job_company below.
     job_id = Column(String(255), index=True, nullable=False)
     job_title = Column(String(255), nullable=False)
-    location = Column(String(255))
+    # TEXT: multi-site postings list every location and pass 1,600 characters
+    location = Column(Text)
     job_url = Column(String(1024), nullable=False)
     company = Column(String(255), nullable=False, index=True)  # Store the company name
     date_posted = Column(DateTime, default=lambda: datetime.now(timezone.utc))
