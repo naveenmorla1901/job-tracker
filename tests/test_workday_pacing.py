@@ -669,3 +669,50 @@ def test_wd3_success_clears_the_zone_parking(monkeypatch):
 
     assert not scrapers._workday_proxy_is_blocked("http://p1:1", "badco2.wd3.myworkdayjobs.com")
     assert now[0] == 100.0
+
+
+def test_dead_pool_goes_direct_on_the_first_request(monkeypatch):
+    calls = []
+
+    def send(self, request, **kwargs):
+        proxy = (kwargs.get("proxies") or {}).get("https")
+        calls.append((proxy, kwargs["timeout"]))
+        if proxy:
+            raise requests.exceptions.ProxyError("Tunnel connection failed: 402")
+        return _FakeResponse(200)
+
+    _pool(monkeypatch, send)
+    host = "abbott.wd5.myworkdayjobs.com"
+
+    assert _get(host).status_code == 200
+    assert [proxy for proxy, _ in calls].count(None) == 1
+    assert len(calls) == 9
+    assert calls[0][1][0] <= scrapers._WORKDAY_PROXY_CONNECT_TIMEOUT
+
+    calls.clear()
+    assert _get(host, "b").status_code == 200
+    assert [proxy for proxy, _ in calls] == [None]
+    assert scrapers.workday_skipped_count() == 0
+
+
+def test_dead_pool_is_probed_again_after_the_cooldown(monkeypatch):
+    broken = [True]
+    calls = []
+
+    def send(self, request, **kwargs):
+        proxy = (kwargs.get("proxies") or {}).get("https")
+        calls.append(proxy)
+        if proxy and broken[0]:
+            raise requests.exceptions.ConnectTimeout("timed out")
+        return _FakeResponse(200)
+
+    now = _pool(monkeypatch, send)
+    host = "abbott.wd5.myworkdayjobs.com"
+    assert _get(host).status_code == 200
+
+    broken[0] = False
+    now[0] += scrapers._WORKDAY_PROXY_FAILURE_COOLDOWN_MAX + 1
+    calls.clear()
+    assert _get(host, "b").status_code == 200
+    assert calls[0] is not None and len(calls) == 1
+

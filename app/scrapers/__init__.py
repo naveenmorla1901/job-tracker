@@ -104,6 +104,9 @@ _WORKDAY_PROXY_ATTEMPTS = max(
 # When every proxy is cooling, a request waits this long in total for one to
 # come back before it is reported as skipped. Direct egress is what Workday is
 # throttling, so a direct retry only wastes a request and never succeeds.
+_WORKDAY_PROXY_CONNECT_TIMEOUT = float(
+    os.getenv("WORKDAY_PROXY_CONNECT_TIMEOUT_SECONDS", "8")
+)
 _WORKDAY_PROXY_MAX_WAIT = float(
     os.getenv("WORKDAY_PROXY_MAX_WAIT_SECONDS", "300")
 )
@@ -451,6 +454,31 @@ def _note_workday_proxy_failure(proxy):
     _block_workday_proxy(proxy, time.monotonic() + cooldown)
 
 
+_workday_pool_dead_logged = False
+
+
+def _workday_pool_is_dead():
+    """True while every proxy is parked after failing to reach Workday.
+
+    A proxy whose cooldown has run out gets probed again, so a renewed plan is
+    picked up without a restart.
+    """
+    if not _WORKDAY_PROXIES:
+        return False
+    return all(
+        max(_shared_count(1, slot), _workday_proxy_failures.get(proxy, 0)) > 0
+        and _workday_proxy_is_blocked(proxy)
+        for slot, proxy in enumerate(_WORKDAY_PROXIES)
+    )
+
+
+def _proxy_timeout(timeout):
+    """``timeout`` with the connect part capped, so dead proxies fail fast."""
+    connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
+    cap = _WORKDAY_PROXY_CONNECT_TIMEOUT
+    return (cap if connect is None else min(connect, cap), read)
+
+
 def _note_workday_proxy_ok(proxy, host=None):
     """The proxy reached Workday, so its throttle and tunnel trouble are over."""
     if not proxy:
@@ -681,7 +709,9 @@ def _install_http_retries():
     # the adapter see it immediately and rotate to the next proxy.
     pool_retry = Retry(
         status_forcelist=(500, 502, 503, 504, 520),
-        **dict(retry_kwargs, connect=0, read=0),
+        # other=0: a refused CONNECT (402) counts as "other" and would
+        # otherwise be retried with backoff on the same dead proxy.
+        **dict(retry_kwargs, connect=0, read=0, other=0),
     )
 
     def stand_in_page(request, age_days):
@@ -796,10 +826,21 @@ def _install_http_retries():
             if pool_mode and host in _workday_throttled_hosts:
                 attempts = 1
             direct_fallback = False
+            # A tunnel that never opens costs Workday nothing, so one pass over
+            # the pool does not count against the attempt limit.
+            free_failures = len(_WORKDAY_PROXIES) if pool_mode else 0
             waited = 0.0
             response = None
             timed_out = None
             while True:
+                if pool_mode and not direct_fallback and _workday_pool_is_dead():
+                    # No quota (402), bad login or unreachable: waiting cannot
+                    # help, so use direct egress.
+                    global _workday_pool_dead_logged
+                    if not _workday_pool_dead_logged:
+                        logger.warning("All Workday proxies are failing; going direct")
+                        _workday_pool_dead_logged = True
+                    direct_fallback = True
                 use_pool = pool_mode and not direct_fallback and not _workday_proxy_disabled
                 proxy = _next_workday_proxy(host) if use_pool else None
                 if use_pool and proxy is None:
@@ -840,12 +881,17 @@ def _install_http_retries():
                 ):
                     chosen = proxy or _WORKDAY_PROXIES[0]
                     send_kwargs["proxies"] = {"http": chosen, "https": chosen}
+                    if pool_mode:
+                        send_kwargs["timeout"] = _proxy_timeout(kwargs["timeout"])
                 try:
                     response = super().send(request, **send_kwargs)
                 except requests.exceptions.ProxyError as exc:
                     if chosen is None:
                         raise
-                    attempts -= 1
+                    if free_failures > 0:
+                        free_failures -= 1
+                    else:
+                        attempts -= 1
                     if _is_proxy_auth_failure(exc):
                         # 407: this proxy's credentials are bad. Only when
                         # every proxy is rejected is direct egress the last
@@ -856,7 +902,7 @@ def _install_http_retries():
                     else:
                         _note_workday_proxy_failure(chosen)
                     if attempts <= 0:
-                        if pool_mode:
+                        if pool_mode and not _workday_pool_is_dead():
                             return skipped_response(request)
                         direct_fallback = True
                     continue
@@ -867,7 +913,13 @@ def _install_http_retries():
                     # a plain ConnectionError, so both are handled here.
                     if chosen is None:
                         raise
-                    attempts -= 1
+                    if (
+                        isinstance(exc, requests.exceptions.ConnectTimeout)
+                        and free_failures > 0
+                    ):
+                        free_failures -= 1
+                    else:
+                        attempts -= 1
                     if isinstance(exc, requests.exceptions.ConnectTimeout):
                         # The tunnel never opened: the proxy is at fault.
                         _note_workday_proxy_failure(chosen)
@@ -876,7 +928,7 @@ def _install_http_retries():
                         # avoid this pairing for a while.
                         _park_workday_proxy_for_host(chosen, host, _WORKDAY_PROXY_COOLDOWN)
                     if attempts <= 0:
-                        if pool_mode:
+                        if pool_mode and not _workday_pool_is_dead():
                             raise
                         direct_fallback = True
                     timed_out = exc
