@@ -1,0 +1,6 @@
+# Install: sudo install -m 644 -o root scripts/job-tracker-changedetection.cron /etc/cron.d/job-tracker-changedetection
+# Adds jobs that changedetection.io found to the tracker, hourly at :27
+# (the changedetection sheet sync runs at :17 and the prune at :47).
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+27 * * * * ubuntu cd /home/ubuntu/job-tracker && venv/bin/python scripts/import_changedetection.py 2>&1 | logger -t cd-import

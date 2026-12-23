@@ -36,7 +36,11 @@ SHOW_NEW = "New since last visit"
 SORTS = {"Posted date (newest)": SORT_POSTED, "First seen by tracker": SORT_FIRST_SEEN}
 
 
-def build_params(hours, families, sort, companies=(), search="", since=None, signal_params=()):
+CHANGEDETECTION = "changedetection"
+
+
+def build_params(hours, families, sort, companies=(), search="", since=None, signal_params=(),
+                 source=None):
     """Query parameters for /jobs/latest as (name, value) pairs."""
     params = [("hours", hours), ("sort", sort)]
     params += [("family", f) for f in families]
@@ -46,6 +50,8 @@ def build_params(hours, families, sort, companies=(), search="", since=None, sig
     if since is not None:
         params.append(("since", since.strftime("%Y-%m-%dT%H:%M:%S")))
     params += list(signal_params)
+    if source:
+        params.append(("source", source))
     return params
 
 
@@ -98,13 +104,20 @@ def display_latest_jobs_page():
     selected_companies = st.sidebar.multiselect("Companies", companies, default=[],
                                                 key="latest_companies")
     search = st.sidebar.text_input("Search title or description", key="latest_search")
+    st.sidebar.subheader("Found by")
+    only_changedetection = st.sidebar.checkbox(
+        "Only change detection finds", key="latest_only_changedetection",
+        help=("Jobs that changedetection.io saw on Workday career sites the tracker "
+              "couldn't scrape. They carry a CHANGE DETECTION tag in the list."),
+    )
 
     since = baseline if show == SHOW_NEW else None
     if show == SHOW_NEW and baseline is None:
         st.info("This is your first visit on this browser account, so everything counts as new.")
 
     params = build_params(WINDOWS[window_label], families, SORTS[sort_label],
-                          selected_companies, search, since, signal_params)
+                          selected_companies, search, since, signal_params,
+                          source=CHANGEDETECTION if only_changedetection else None)
     data = fetch_data_with_params("jobs/latest", params, timeout=60)
     if data is None:
         st.error("Could not load jobs from the API.")
@@ -117,6 +130,9 @@ def display_latest_jobs_page():
         st.subheader(f"{data.get('total', len(jobs))} jobs · {label}")
         if baseline:
             st.caption(f"Last visit: {format_job_date(baseline.strftime('%Y-%m-%d %H:%M:%S'))}")
+        found = (data.get("source_counts") or {}).get(CHANGEDETECTION, 0)
+        if found and not only_changedetection:
+            st.caption(f"{found} of these were found by change detection (tagged CHANGE DETECTION).")
     with head_right:
         if st.button("Mark all as seen", key="latest_mark_seen",
                      help="Start the NEW tags and the 'new since last visit' view from now."):

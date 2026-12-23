@@ -8,6 +8,7 @@ import logging
 import time
 
 from app.company_aliases import COMPANY_ALIASES
+from app.job_sources import FOUND_BY_KEY
 from app.db.models import Job, Role
 from app.db.database import get_db
 from app.job_window import parse_posted_date, resolve_date_posted
@@ -154,6 +155,18 @@ def merge_company_aliases(db: Session) -> int:
         db.expire_all()
     return moved
 
+def keep_found_by(previous_raw: Any, job_data: Any) -> Any:
+    """New raw_data for a row, keeping who first found the job.
+
+    A job that changedetection.io found before the scraper did carries
+    ``found_by`` in its raw_data, and the site tags it. A later scrape replaces
+    raw_data wholesale, so carry the marker over instead of losing the tag.
+    """
+    if (isinstance(previous_raw, dict) and previous_raw.get(FOUND_BY_KEY)
+            and isinstance(job_data, dict) and FOUND_BY_KEY not in job_data):
+        return {**job_data, FOUND_BY_KEY: previous_raw[FOUND_BY_KEY]}
+    return job_data
+
 def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) -> Tuple[bool, Job, bool]:
     """
     Insert or update a job in the database with improved duplicate handling
@@ -208,7 +221,7 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
                 existing_job.description = new_description
             existing_job.last_updated = datetime.utcnow()
             existing_job.is_active = True  # Ensure it's marked as active
-            existing_job.raw_data = job_data
+            existing_job.raw_data = keep_found_by(existing_job.raw_data, job_data)
             
             # Check if this role is already associated with the job
             add_role_to_job(db, existing_job, role)
