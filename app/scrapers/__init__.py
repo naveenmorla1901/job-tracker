@@ -63,7 +63,7 @@ WORKDAY_USER_AGENT = os.getenv(
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 )
 # Without a proxy pool every Workday request leaves from one address (the
-# server's own, or a single proxy such as WORKDAY_HOME_PROXY_URL). Space those
+# server's own, or a single proxy). Space those
 # out one at a time across all workers (in addition to
 # WORKDAY_REQUESTS_PER_SECOND) so the boards see a slow, steady visitor
 # instead of a burst. 0 turns this off.
@@ -124,14 +124,6 @@ _WORKDAY_PROXIES = _parse_workday_proxies(
         filter(None, (os.getenv("WORKDAY_PROXY_URLS"), os.getenv("WORKDAY_PROXY_URL")))
     )
 )
-# WORKDAY_HOME_PROXY_URL sends every Workday request through one exit of your
-# own, such as a tunnel to a home machine (http://127.0.0.1:3128 on the
-# server), in place of the paid pool. Workday treats a home address far better
-# than a cloud one. Set in ~/.job_tracker/workday_home_proxy.env or the service
-# environment; deploys never write it.
-_WORKDAY_HOME_PROXY = (os.getenv("WORKDAY_HOME_PROXY_URL") or "").strip()
-if _WORKDAY_HOME_PROXY:
-    _WORKDAY_PROXIES = [_WORKDAY_HOME_PROXY]
 # Proxies recover from a 429 at very different speeds: the production probe
 # (scripts/probe_workday_proxies.py) saw one answer again after 30s while
 # others were still throttled after 5 minutes. Parking every proxy for the same

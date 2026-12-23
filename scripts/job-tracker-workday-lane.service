@@ -1,0 +1,25 @@
+# Workday lane (app/workday_lane.py): every Workday board one at a time, all day,
+# requests 30 s apart. While it runs, the 4 AM / 1 PM cycles skip Workday boards.
+# Install: sudo install -m 644 scripts/job-tracker-workday-lane.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now job-tracker-workday-lane
+# Stop:    sudo systemctl disable --now job-tracker-workday-lane  (cycles take Workday back within 30 min)
+[Unit]
+Description=Job Tracker Workday lane (one board at a time, all day)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/job-tracker
+Environment="PYTHONPATH=/home/ubuntu/job-tracker"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/ubuntu/job-tracker/venv/bin/python -m app.workday_lane --loop
+Restart=always
+RestartSec=60
+Nice=10
+MemoryMax=400M
+StandardOutput=append:/home/ubuntu/job-tracker/workday_lane.log
+StandardError=append:/home/ubuntu/job-tracker/workday_lane.log
+
+[Install]
+WantedBy=multi-user.target

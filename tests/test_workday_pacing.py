@@ -866,15 +866,3 @@ def test_direct_429_sends_one_request_and_rests_the_board(monkeypatch):
     assert first.status_code == 429 and second.status_code == 429
     assert len(calls) == 1  # the second was answered locally, nothing sent
 
-
-def test_home_proxy_replaces_the_pool(monkeypatch):
-    import importlib
-    monkeypatch.setenv("WORKDAY_PROXY_URLS", "http://dead1:1,http://dead2:2")
-    monkeypatch.setenv("WORKDAY_HOME_PROXY_URL", "http://127.0.0.1:3128")
-    try:
-        reloaded = importlib.reload(scrapers)
-        assert reloaded._WORKDAY_PROXIES == ["http://127.0.0.1:3128"]
-    finally:
-        monkeypatch.delenv("WORKDAY_HOME_PROXY_URL")
-        monkeypatch.delenv("WORKDAY_PROXY_URLS")
-        importlib.reload(scrapers)

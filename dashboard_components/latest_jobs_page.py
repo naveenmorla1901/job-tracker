@@ -108,7 +108,7 @@ def display_latest_jobs_page():
     only_changedetection = st.sidebar.checkbox(
         "Only change detection finds", key="latest_only_changedetection",
         help=("Jobs that changedetection.io saw on Workday career sites the tracker "
-              "couldn't scrape. They carry a CHANGE DETECTION tag in the list."),
+              "couldn't scrape. They carry a CD tag in the list."),
     )
 
     since = baseline if show == SHOW_NEW else None
@@ -132,7 +132,7 @@ def display_latest_jobs_page():
             st.caption(f"Last visit: {format_job_date(baseline.strftime('%Y-%m-%d %H:%M:%S'))}")
         found = (data.get("source_counts") or {}).get(CHANGEDETECTION, 0)
         if found and not only_changedetection:
-            st.caption(f"{found} of these were found by change detection (tagged CHANGE DETECTION).")
+            st.caption(f"{found} of these were found by change detection (tagged CD).")
     with head_right:
         if st.button("Mark all as seen", key="latest_mark_seen",
                      help="Start the NEW tags and the 'new since last visit' view from now."):
