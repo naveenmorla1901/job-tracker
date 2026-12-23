@@ -9,6 +9,7 @@ import logging
 from app.db.database import get_db
 from app.db.models import Job, Role
 from app.db.crud import get_or_create_role
+from app.job_sources import FOUND_BY_KEY, SOURCES
 from app.matching import get_matcher
 from app.role_categories import CATEGORIES, classify_title
 from app.role_families import DEFAULT_FAMILIES, FAMILIES, classify_family, unknown_families
@@ -533,6 +534,9 @@ def get_latest_jobs(
     level: Optional[List[str]] = Query(None, description=f"Any of {LEVELS}"),
     limit: int = Query(500, ge=1, le=2000),
     offset: int = Query(0, ge=0),
+    source: Optional[str] = Query(
+        None, description=f"Only jobs first found by one of {SOURCES} (e.g. changedetection)"
+    ),
 ):
     """Newest DS / ML / AI postings, independent of the resume match score.
 
@@ -548,12 +552,19 @@ def get_latest_jobs(
     signal_filter = _SignalFilter(location_scope, sponsorship, level)
     now = datetime.utcnow()
     since = _naive_utc(since)
+    if not isinstance(source, str) or not source:
+        source = None  # called directly (tests) the default is a Query object
+    elif source not in SOURCES:
+        raise HTTPException(422, f"source must be one of {SOURCES}")
 
+    found_by = Job.raw_data[FOUND_BY_KEY].as_string()
     query = db.query(
         Job.id, Job.job_id, Job.job_title, Job.company, Job.location,
         Job.job_url, Job.date_posted, Job.employment_type, Job.first_seen,
-        Job.description,
+        Job.description, found_by.label("found_by"),
     ).filter(Job.is_active == True, Job.date_posted >= posted_cutoff(hours, now))  # noqa: E712
+    if source is not None:
+        query = query.filter(found_by == source)
 
     if since is not None:
         query = query.filter(Job.first_seen > since)
@@ -565,6 +576,7 @@ def get_latest_jobs(
 
     jobs_list = []
     family_counts = {name: 0 for name in FAMILIES}
+    source_counts = {name: 0 for name in SOURCES}
     for row in query.order_by(*_order_by(sort)).limit(MAX_LATEST_SCAN).all():
         if not _posted_within(row.date_posted, hours, now):
             continue
@@ -576,6 +588,8 @@ def get_latest_jobs(
             continue
         for name in families:
             family_counts[name] += 1
+        if row.found_by in source_counts:
+            source_counts[row.found_by] += 1
         jobs_list.append({
             "id": row.id,
             "job_id": row.job_id,
@@ -587,6 +601,7 @@ def get_latest_jobs(
             "employment_type": row.employment_type,
             "families": families,
             "first_seen": row.first_seen.strftime("%Y-%m-%d %H:%M:%S") if row.first_seen else None,
+            "found_by": row.found_by,
             **signals,
         })
 
@@ -597,6 +612,8 @@ def get_latest_jobs(
         "offset": offset,
         "limit": limit,
         "family_counts": family_counts,
+        "source_counts": source_counts,
+        "source": source,
         "sort": sort,
         "hours": hours,
         "since": since.strftime("%Y-%m-%d %H:%M:%S") if since else None,

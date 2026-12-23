@@ -185,8 +185,13 @@ def display_custom_jobs_table(df_jobs, sort_by=None, show_first_seen=False,
         already_applied = job_id in applied_ids
 
         title_cell = title
+        if row.get("found_by") == "changedetection":
+            title_cell = (
+                "<span class='tag tag-cd' title='Found by change detection on a career "
+                "site the tracker could not scrape'>CHANGE DETECTION</span> " + title_cell
+            )
         if new_since_str and str(row.get("first_seen") or "") > new_since_str:
-            title_cell = "<span class='tag tag-new'>NEW</span> " + title
+            title_cell = "<span class='tag tag-new'>NEW</span> " + title_cell
         cells = [
             f"<td title='{title}'>{title_cell}</td>",
             f"<td>{company}</td>",
@@ -296,6 +301,7 @@ def display_custom_jobs_table(df_jobs, sort_by=None, show_first_seen=False,
             font-size: 0.7rem; font-weight: bold; vertical-align: middle;
         }}
         .tag-new {{ background-color: #e65100; color: #fff3e0; }}
+        .tag-cd {{ background-color: #006064; color: #b2ebf2; }}
         .tag-unclear {{ background-color: #4e342e; color: #ffcc80; }}
         .tag-nonus {{ background-color: #4a148c; color: #e1bee7; }}
         .visa-yes {{ background-color: #1b5e20; color: #b9f6ca; }}
