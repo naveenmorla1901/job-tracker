@@ -20,7 +20,7 @@ and adds the postings the tracker doesn't have yet:
   same job keeps that marker (`keep_found_by` in `app/db/crud.py`);
 - it never calls Workday itself and never marks jobs inactive.
 
-On the site, **Newest DS/ML/AI** shows a teal **CHANGE DETECTION** tag on those
+On the site, **Newest DS/ML/AI** shows a teal **CD** tag on those
 rows, a count under the heading, and a sidebar checkbox **Only change detection
 finds**. The API equivalent is `/api/jobs/latest?source=changedetection`; every
 row from `/api/jobs/latest` has a `found_by` field.

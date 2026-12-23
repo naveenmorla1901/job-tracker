@@ -8,6 +8,7 @@ production without waiting for the hourly cycle.
 """
 
 import argparse
+import json
 import multiprocessing
 import os
 import sys
@@ -50,12 +51,21 @@ def main(argv=None):
     parser.add_argument(
         "--dry-run", action="store_true", help="run the scraper without recording"
     )
+    parser.add_argument(
+        "--roles", help="only these role searches, separated by |, e.g. 'Data Scientist|AI Engineer'"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="end with one JSON summary line (used by app.workday_lane)"
+    )
     args = parser.parse_args(argv)
 
     enable_workday_pacing()
+    roles = resolve_roles_for_scraper(args.scraper)
+    if args.roles:
+        roles = [r.strip() for r in args.roles.split("|") if r.strip()]
     result = fetch_scraper_output(
         args.scraper,
-        resolve_roles_for_scraper(args.scraper),
+        roles,
         args.days,
         known_jobs=known_jobs_for_scraper(args.scraper),
     )
@@ -69,12 +79,28 @@ def main(argv=None):
     for line in errors[:10]:
         print("  {}".format(line))
 
-    if args.dry_run:
-        return 0
-
-    record_scraper_result(result)
-    print("recorded run for {}".format(args.scraper))
+    status = "dry-run"
+    if not args.dry_run:
+        status = record_scraper_result(result)
+        print("recorded run for {}".format(args.scraper))
+    if args.json:
+        print(json.dumps(summarize(args.scraper, roles, result, jobs, status)))
     return 0
+
+
+def summarize(scraper, roles, result, jobs, status):
+    """One-line summary for the Workday lane."""
+    errors = result.get("error_lines") or []
+    refused = any("429" in line or "Too Many Requests" in line for line in errors)
+    return {
+        "scraper": scraper,
+        "roles": list(roles),
+        "status": status,
+        "jobs": jobs,
+        "errors": len(errors),
+        "rate_limited": refused,
+        "crash": result.get("crash"),
+    }
 
 
 if __name__ == "__main__":

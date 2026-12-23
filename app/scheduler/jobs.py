@@ -1592,6 +1592,14 @@ def run_all_scrapers(days_back=7, include_workday=True):
 
 def _run_scraper_cycle(days_back=7, include_workday=True):
     """One scraper cycle; the caller holds the cross-process cycle lock."""
+    if include_workday:
+        from app.workday_lane import lane_is_active
+
+        if lane_is_active():
+            # The Workday lane visits those boards one at a time all day;
+            # a burst from this cycle is exactly what gets the server refused.
+            logger.info("Workday lane is running; this cycle skips Workday boards")
+            include_workday = False
     started = datetime.now(timezone.utc)
     reset_global_stats()
 

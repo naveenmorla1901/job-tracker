@@ -188,7 +188,7 @@ def display_custom_jobs_table(df_jobs, sort_by=None, show_first_seen=False,
         if row.get("found_by") == "changedetection":
             title_cell = (
                 "<span class='tag tag-cd' title='Found by change detection on a career "
-                "site the tracker could not scrape'>CHANGE DETECTION</span> " + title_cell
+                "site the tracker could not scrape'>CD</span> " + title_cell
             )
         if new_since_str and str(row.get("first_seen") or "") > new_since_str:
             title_cell = "<span class='tag tag-new'>NEW</span> " + title_cell
