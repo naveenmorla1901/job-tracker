@@ -24,9 +24,11 @@ from ~/.job_tracker/changedetection.env (never printed).
 
     python scripts/changedetection_diagnose.py set-headers --dry-run
     python scripts/changedetection_diagnose.py set-headers
+    python scripts/changedetection_diagnose.py set-headers --restore /tmp/cddiag/headers_backup.json
         THE FIX: give every Workday watch the browser-style headers that got
         jobs in the probe (current Chrome user agent, JSON Accept and
         Content-Type, Origin, Referer). Other headers a watch has are kept.
+        Old headers are saved first; --restore puts them back.
         Only set-headers changes anything; it deletes nothing.
 """
 import argparse
@@ -245,9 +247,24 @@ def cmd_recheck(api, args):
     print(f"Done: {counts['ok']} ok, {counts['error']} still failing")
 
 
+def _put_headers(api, uuid, headers):
+    r = requests.put(f"{api.base}/api/v1/watch/{uuid}", headers=api.headers,
+                     json={"headers": headers}, timeout=30)
+    if r.status_code != 200:
+        sys.exit(f"update of {uuid} refused, HTTP {r.status_code} {r.text[:120]}")
+    time.sleep(0.2)
+
+
 def cmd_set_headers(api, args):
+    if args.restore:
+        saved = json.load(open(args.restore))
+        for uuid, headers in saved.items():
+            _put_headers(api, uuid, headers)
+        print(f"restored the headers of {len(saved)} watches from {args.restore}")
+        return
     watches = api.watches()
     changed = 0
+    backup = {}
     for i, uuid in enumerate(sorted(watches, key=lambda u: watches[u].get("title") or "")):
         current = api.watch(uuid).get("headers") or {}
         new = merged_headers(current, watches[uuid]["url"])
@@ -260,14 +277,13 @@ def cmd_set_headers(api, args):
                 print("  " + json.dumps({k: ("<hidden>" if SECRET_HEADER.search(k) else v)
                                           for k, v in new.items()}, indent=2).replace("\n", "\n  "))
             continue
-        r = requests.put(f"{api.base}/api/v1/watch/{uuid}", headers=api.headers,
-                         json={"headers": new}, timeout=30)
-        if r.status_code != 200:
-            print(f"  {watches[uuid].get('title')}: update refused, HTTP {r.status_code} {r.text[:120]}")
-            sys.exit(1)
-        time.sleep(0.2)
+        backup[uuid] = current
+        with open(args.backup, "w") as fh:  # written before each change, so a stop loses nothing
+            json.dump(backup, fh)
+        _put_headers(api, uuid, new)
     verb = "would update" if args.dry_run else "updated"
-    print(f"{verb} {changed} of {len(watches)} Workday watches")
+    print(f"{verb} {changed} of {len(watches)} Workday watches"
+          + ("" if args.dry_run or not changed else f"; old headers saved in {args.backup}"))
     if not args.dry_run and watches:
         uuid = next(iter(watches))
         ua = (api.watch(uuid).get("headers") or {}).get("User-Agent", "")
@@ -288,6 +304,9 @@ def main(argv=None):
             p.add_argument("--ua", help="changedetection's user agent if it isn't the default")
     fix = sub.add_parser("set-headers")
     fix.add_argument("--dry-run", action="store_true")
+    fix.add_argument("--backup", default="/tmp/cddiag/headers_backup.json",
+                     help="where the old headers are saved before changing them")
+    fix.add_argument("--restore", help="put back the headers saved in this backup file")
     args = parser.parse_args(argv)
     api = Api()
     {"report": cmd_report, "probe": cmd_probe, "recheck": cmd_recheck,
