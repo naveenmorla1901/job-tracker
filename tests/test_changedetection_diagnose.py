@@ -50,3 +50,15 @@ def test_pick_failing_spreads_over_clusters_first():
     assert [w["title"] for _, w in diag._pick_failing(FakeApi(), _args(all=True))] == \
         ["acme", "globex", "initech"]
     assert [w["title"] for _, w in diag._pick_failing(FakeApi(), _args(titles="initech"))] == ["initech"]
+
+
+def test_merged_headers_sets_browser_headers_and_keeps_others():
+    existing = {"user-agent": "old", "X-Custom": "1", "content-type": "text/plain"}
+    new = diag.merged_headers(existing, WD5)
+    assert new["User-Agent"] == diag.BROWSER_UA
+    assert new["Content-Type"] == "application/json"
+    assert new["X-Custom"] == "1"
+    assert "user-agent" not in new and "content-type" not in new
+    assert new["Referer"] == "https://globex.wd5.myworkdayjobs.com/en-US/Jobs"
+    assert new["Origin"] == "https://globex.wd5.myworkdayjobs.com"
+    assert diag.merged_headers(new, WD5) == new
