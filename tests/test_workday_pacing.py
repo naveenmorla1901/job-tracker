@@ -716,3 +716,111 @@ def test_dead_pool_is_probed_again_after_the_cooldown(monkeypatch):
     assert _get(host, "b").status_code == 200
     assert calls[0] is not None and len(calls) == 1
 
+
+
+# --- browser-style headers and direct spacing (Dec 2026 Oracle diagnosis) ---
+def _capture(monkeypatch):
+    sent = []
+
+    def fake_send(self, request, **kwargs):
+        sent.append((request, kwargs.get("proxies")))
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    return sent
+
+
+def _send(method, url, **kwargs):
+    request = requests.Request(method, url, **kwargs).prepare()
+    return requests.Session().get_adapter(url).send(request)
+
+
+def test_workday_search_gets_browser_headers(monkeypatch):
+    sent = _capture(monkeypatch)
+    url = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs"
+    _send("POST", url, json={"searchText": "Data Scientist"},
+          headers={"User-Agent": "Mozilla/5.0 Chrome/91.0", "Referer": "https://evil.example/"})
+    request = sent[0][0]
+    assert request.headers["User-Agent"] == scrapers.WORKDAY_USER_AGENT
+    assert "Chrome/91" not in request.headers["User-Agent"]
+    assert request.headers["Accept"] == "application/json"
+    assert request.headers["Content-Type"] == "application/json"
+    assert request.headers["Origin"] == "https://acme.wd5.myworkdayjobs.com"
+    assert request.headers["Referer"] == "https://acme.wd5.myworkdayjobs.com/en-US/External"
+    assert request.headers["Accept-Language"].startswith("en-US")
+
+
+def test_workday_keeps_the_scrapers_own_board_referer(monkeypatch):
+    sent = _capture(monkeypatch)
+    _send("GET", "https://acme.wd5.myworkdayjobs.com/en-US/External/job/Columbus/DS_R1",
+          headers={"Referer": "https://acme.wd5.myworkdayjobs.com/en-US/External"})
+    request = sent[0][0]
+    assert request.headers["Referer"] == "https://acme.wd5.myworkdayjobs.com/en-US/External"
+    assert request.headers["User-Agent"] == scrapers.WORKDAY_USER_AGENT
+    assert "Origin" not in request.headers  # a page GET from a browser sends none
+
+
+def test_other_hosts_keep_their_headers(monkeypatch):
+    sent = _capture(monkeypatch)
+    _send("GET", "https://boards.greenhouse.io/acme", headers={"User-Agent": "mine"})
+    assert sent[0][0].headers["User-Agent"] == "mine"
+    assert "Origin" not in sent[0][0].headers
+
+
+def test_board_root_for_each_url_shape():
+    root = scrapers._workday_board_root
+    assert root("https://a.wd1.myworkdayjobs.com/wday/cxs/a/Ext/jobs") == \
+        ("https://a.wd1.myworkdayjobs.com", "https://a.wd1.myworkdayjobs.com/en-US/Ext")
+    assert root("https://a.wd1.myworkdayjobs.com/Ext/job/x_R1")[1] == "https://a.wd1.myworkdayjobs.com/en-US/Ext"
+    assert root("https://a.wd1.myworkdayjobs.com/")[1] == "https://a.wd1.myworkdayjobs.com/"
+
+
+def test_direct_workday_requests_are_spaced_by_the_direct_gap(monkeypatch):
+    now = [100.0]
+    sleeps = []
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scrapers.time, "sleep", sleeps.append)
+    monkeypatch.setattr(scrapers, "_WORKDAY_DIRECT_GAP", 5.0)
+    next_time = _FakeValue(0.0)
+    scrapers.set_workday_budget(None, 0.3, next_time, _FakeLock())
+
+    scrapers._wait_for_workday_slot(direct=True)
+    scrapers._wait_for_workday_slot(direct=True)
+    assert sleeps == [5.0]  # the gap wins over 0.3 req/s (3.33 s)
+
+    # through a proxy only the requests-per-second budget applies
+    now[0] = next_time.value
+    scrapers._wait_for_workday_slot(direct=False)
+    scrapers._wait_for_workday_slot(direct=False)
+    assert sleeps[-1] == pytest.approx(1 / 0.3)
+
+
+def test_direct_gap_applies_even_without_a_rate(monkeypatch):
+    now = [0.0]
+    sleeps = []
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scrapers.time, "sleep", sleeps.append)
+    monkeypatch.setattr(scrapers, "_WORKDAY_DIRECT_GAP", 5.0)
+    scrapers.set_workday_budget(None, 0.0, _FakeValue(0.0), _FakeLock())
+    scrapers._wait_for_workday_slot(direct=True)
+    scrapers._wait_for_workday_slot(direct=True)
+    assert sleeps == [5.0]
+
+
+def test_standalone_runs_are_not_paced(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("no budget set, so no pacing")
+
+    monkeypatch.setattr(scrapers.time, "sleep", fail)
+    scrapers._wait_for_workday_slot(direct=True)
+
+
+def test_adapter_uses_the_direct_gap_without_proxies(monkeypatch):
+    sent = _capture(monkeypatch)
+    calls = []
+    monkeypatch.setattr(scrapers, "_wait_for_workday_slot", lambda direct=False: calls.append(direct))
+    _send("POST", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs", json={})
+    scrapers.set_workday_proxy("http://u:p@proxy.example:8080")
+    _send("POST", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs", json={})
+    assert calls == [True, False]
+    assert sent[1][1] is not None

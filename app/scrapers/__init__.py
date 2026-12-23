@@ -51,6 +51,53 @@ _HTTP_DEFAULT_TIMEOUT = (
     float(os.getenv("SCRAPER_HTTP_TIMEOUT_SECONDS", "20")),
 )
 _workday_blocked_until = {}
+# Workday's edge blocks requests that don't look like its own job page asking
+# for results. A Dec 2026 test from the Oracle server: browser-style requests
+# (current Chrome user agent, JSON Accept, Origin and Referer of the board)
+# got jobs 5 times out of 6, while an old user agent with no Origin was
+# refused every time. Each scraper sets its own headers (many still a 2021
+# Chrome 91 agent), so the adapter sets these on every Workday request.
+WORKDAY_USER_AGENT = os.getenv(
+    "WORKDAY_USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+)
+# Without working proxies every Workday request leaves from the server's own
+# address. Space those out one at a time across all workers (in addition to
+# WORKDAY_REQUESTS_PER_SECOND) so the boards see a slow, steady visitor
+# instead of a burst. 0 turns this off.
+_WORKDAY_DIRECT_GAP = max(0.0, float(os.getenv("WORKDAY_DIRECT_GAP_SECONDS", "5")))
+
+
+def _workday_board_root(url):
+    """https://host/<site> for a CXS or job URL, the page a browser would be on."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    site = None
+    if len(parts) >= 4 and parts[0] == "wday" and parts[1] == "cxs":
+        site = parts[3]
+    elif parts:
+        site = parts[1] if re.fullmatch(r"[a-z]{2}-[A-Z]{2}", parts[0]) and len(parts) > 1 else parts[0]
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return origin, (f"{origin}/en-US/{site}" if site and site != "job" else f"{origin}/")
+
+
+def browser_headers_for_workday(request):
+    """Make a Workday request look like the board's own page (in place)."""
+    origin, page = _workday_board_root(request.url)
+    headers = request.headers
+    headers["User-Agent"] = WORKDAY_USER_AGENT
+    headers.setdefault("Accept-Language", "en-US,en;q=0.9")
+    if "/wday/cxs/" in request.url:
+        headers["Accept"] = "application/json"
+        if request.method == "POST":
+            headers.setdefault("Content-Type", "application/json")
+            headers["Origin"] = origin
+    if not headers.get("Referer") or not str(headers.get("Referer")).startswith(origin):
+        headers["Referer"] = page
+    return request
 # Workday throttles datacenter egress ranges and limits each client IP
 # separately. With a pool of proxies, Workday requests rotate across them
 # round-robin so one IP's budget does not gate the whole cycle; every other
@@ -593,16 +640,25 @@ def set_workday_slots(semaphore):
     set_workday_budget(semaphore)
 
 
-def _wait_for_workday_slot():
-    """Reserve the next Workday request time and sleep until it is due."""
-    if _workday_rate <= 0 or _workday_next is None:
+def _wait_for_workday_slot(direct=False):
+    """Reserve the next Workday request time and sleep until it is due.
+
+    ``direct`` requests (no proxy) are spaced at least WORKDAY_DIRECT_GAP_SECONDS
+    apart, shared by every worker, whatever the requests-per-second budget.
+    """
+    if _workday_next is None:
+        return
+    interval = 1.0 / _workday_rate if _workday_rate > 0 else 0.0
+    if direct:
+        interval = max(interval, _WORKDAY_DIRECT_GAP)
+    if interval <= 0:
         return
     now = time.monotonic()
     if _workday_lock is not None:
         _workday_lock.acquire()
     try:
         scheduled = max(now, _workday_next.value)
-        _workday_next.value = scheduled + (1.0 / _workday_rate)
+        _workday_next.value = scheduled + interval
     finally:
         if _workday_lock is not None:
             _workday_lock.release()
@@ -867,7 +923,11 @@ def _install_http_retries():
                 if workday and not use_pool and _workday_is_blocked(host):
                     return cooldown_response(request)
                 if workday:
-                    _wait_for_workday_slot()
+                    browser_headers_for_workday(request)
+                    goes_direct = not (
+                        _WORKDAY_PROXIES and not _workday_proxy_disabled and not direct_fallback
+                    )
+                    _wait_for_workday_slot(direct=goes_direct)
                 slots = _workday_slots if workday else None
                 if slots is not None:
                     slots.acquire()
