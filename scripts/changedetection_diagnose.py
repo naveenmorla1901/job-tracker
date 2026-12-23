@@ -19,10 +19,15 @@ from ~/.job_tracker/changedetection.env (never printed).
         Asks changedetection to recheck 3 failing watches, one at a time with
         --gap seconds between them, and prints each new result.
 
-    python scripts/changedetection_diagnose.py recheck --all --gap 60
-        The slow recheck of every failing watch (the fix when pacing is the cause).
+    python scripts/changedetection_diagnose.py recheck --all --gap 45
+        The slow recheck of every failing watch.
 
-Nothing here changes a watch's settings or deletes anything.
+    python scripts/changedetection_diagnose.py set-headers --dry-run
+    python scripts/changedetection_diagnose.py set-headers
+        THE FIX: give every Workday watch the browser-style headers that got
+        jobs in the probe (current Chrome user agent, JSON Accept and
+        Content-Type, Origin, Referer). Other headers a watch has are kept.
+        Only set-headers changes anything; it deletes nothing.
 """
 import argparse
 import json
@@ -60,6 +65,22 @@ def cluster_of(url):
 def board_page(url):
     parts = parse_cxs_url(url) or {}
     return f"https://{parts.get('host', '')}/en-US/{parts.get('site', '')}"
+
+
+def browser_headers(url):
+    """Headers that look like the board's own page asking for jobs."""
+    page = board_page(url)
+    return {"Accept": "application/json", "Content-Type": "application/json",
+            "Accept-Language": "en-US", "User-Agent": BROWSER_UA,
+            "Origin": page.split("/en-US")[0], "Referer": page}
+
+
+def merged_headers(existing, url):
+    """The watch's headers with the browser ones set (case-insensitive keys)."""
+    wanted = browser_headers(url)
+    lowered = {k.lower() for k in wanted}
+    kept = {k: v for k, v in (existing or {}).items() if k.lower() not in lowered}
+    return {**kept, **wanted}
 
 
 def classify_reply(status, body):
@@ -190,9 +211,7 @@ def cmd_probe(api, args):
     for uuid, summary in _pick_failing(api, args):
         watch = api.watch(uuid)
         url, body = watch["url"], watch.get("body") or DEFAULT_BODY
-        browser = {"Accept": "application/json", "Content-Type": "application/json",
-                   "Accept-Language": "en-US", "User-Agent": BROWSER_UA,
-                   "Origin": board_page(url).split("/en-US")[0], "Referer": board_page(url)}
+        browser = browser_headers(url)
         cd_headers = {"User-Agent": args.ua or CD_DEFAULT_UA, **(watch.get("headers") or {})}
         print(f"\n{summary.get('title')} ({cluster_of(url)})  {url}")
         for label, send, headers in (("a curl + browser headers", _curl, browser),
@@ -226,6 +245,35 @@ def cmd_recheck(api, args):
     print(f"Done: {counts['ok']} ok, {counts['error']} still failing")
 
 
+def cmd_set_headers(api, args):
+    watches = api.watches()
+    changed = 0
+    for i, uuid in enumerate(sorted(watches, key=lambda u: watches[u].get("title") or "")):
+        current = api.watch(uuid).get("headers") or {}
+        new = merged_headers(current, watches[uuid]["url"])
+        if new == current:
+            continue
+        changed += 1
+        if args.dry_run:
+            if changed == 1:
+                print(f"Example, {watches[uuid].get('title')}:")
+                print("  " + json.dumps({k: ("<hidden>" if SECRET_HEADER.search(k) else v)
+                                          for k, v in new.items()}, indent=2).replace("\n", "\n  "))
+            continue
+        r = requests.put(f"{api.base}/api/v1/watch/{uuid}", headers=api.headers,
+                         json={"headers": new}, timeout=30)
+        if r.status_code != 200:
+            print(f"  {watches[uuid].get('title')}: update refused, HTTP {r.status_code} {r.text[:120]}")
+            sys.exit(1)
+        time.sleep(0.2)
+    verb = "would update" if args.dry_run else "updated"
+    print(f"{verb} {changed} of {len(watches)} Workday watches")
+    if not args.dry_run and watches:
+        uuid = next(iter(watches))
+        ua = (api.watch(uuid).get("headers") or {}).get("User-Agent", "")
+        print("check:", "browser user agent set" if "Chrome/131" in ua else "NOT SET")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -238,9 +286,12 @@ def main(argv=None):
         p.add_argument("--titles", help="comma-separated watch titles instead of picking")
         if name == "probe":
             p.add_argument("--ua", help="changedetection's user agent if it isn't the default")
+    fix = sub.add_parser("set-headers")
+    fix.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     api = Api()
-    {"report": cmd_report, "probe": cmd_probe, "recheck": cmd_recheck}[args.cmd](api, args)
+    {"report": cmd_report, "probe": cmd_probe, "recheck": cmd_recheck,
+     "set-headers": cmd_set_headers}[args.cmd](api, args)
 
 
 if __name__ == "__main__":
