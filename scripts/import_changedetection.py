@@ -36,6 +36,8 @@ def main(argv=None):
     parser.add_argument("--show", type=int, default=15, help="how many jobs or watch names to list")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    # app.db.database logs its URL (with the password) at INFO; keep it quiet.
+    logging.getLogger("job_tracker.database").setLevel(logging.WARNING)
 
     url, key = load_settings()
     if not key:
