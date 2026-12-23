@@ -39,7 +39,7 @@ class FakeApi:
 
 
 def _args(**kw):
-    base = dict(count=2, all=False, titles=None)
+    base = dict(count=2, all=False, titles=None, browser_only=False)
     base.update(kw)
     return SimpleNamespace(**base)
 

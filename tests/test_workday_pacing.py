@@ -413,11 +413,15 @@ def test_pool_disables_429_retry_only_for_workday_hosts():
     assert 429 in eightfold.max_retries.status_forcelist
 
 
-def test_workday_keeps_429_retry_without_a_pool():
-    for value in ("", "http://p1:1"):
+def test_workday_never_gets_the_quick_429_retry():
+    # A quick retry after a 429 sent a refusing board four more requests in
+    # half a minute, past the spacing; the adapter rests the board instead.
+    for value in ("", "http://p1:1", "http://p1:1,http://p2:2"):
         scrapers.set_workday_proxy(value)
         adapter = requests.Session().get_adapter("https://acme.wd1.myworkdayjobs.com/")
-        assert 429 in adapter.max_retries.status_forcelist
+        assert 429 not in adapter.max_retries.status_forcelist
+        other = requests.Session().get_adapter("https://boards.greenhouse.io/acme")
+        assert 429 in other.max_retries.status_forcelist
 
 
 def test_set_workday_slots_is_concurrency_only():
@@ -822,5 +826,55 @@ def test_adapter_uses_the_direct_gap_without_proxies(monkeypatch):
     _send("POST", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs", json={})
     scrapers.set_workday_proxy("http://u:p@proxy.example:8080")
     _send("POST", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs", json={})
-    assert calls == [True, False]
+    assert calls == [True, True]  # one proxy is still one address
     assert sent[1][1] is not None
+    scrapers.set_workday_proxy("http://u:p@a.example:1,http://u:p@b.example:2")
+    _send("POST", "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs", json={})
+    assert calls == [True, True, False]  # a pool keeps the per-second budget only
+
+
+class _Resp429:
+    status_code = 429
+    content = b""
+
+    def __init__(self, retry_after=None):
+        self.headers = {"Retry-After": retry_after} if retry_after else {}
+
+
+def test_a_429_rests_the_board_for_the_cooldown_or_retry_after(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(scrapers.time, "monotonic", lambda: now[0])
+    scrapers._workday_note_rate_limit("a.wd5.myworkdayjobs.com", _Resp429())
+    assert scrapers._workday_blocked_until["a.wd5.myworkdayjobs.com"] == 1000 + scrapers._WORKDAY_429_COOLDOWN
+    scrapers._workday_note_rate_limit("b.wd5.myworkdayjobs.com", _Resp429("7200"))
+    assert scrapers._workday_blocked_until["b.wd5.myworkdayjobs.com"] == 1000 + 7200
+    scrapers._workday_note_rate_limit("c.wd5.myworkdayjobs.com", _Resp429("Wed, 23 Dec 2026 10:00:00 GMT"))
+    assert scrapers._workday_blocked_until["c.wd5.myworkdayjobs.com"] == 1000 + scrapers._WORKDAY_429_COOLDOWN
+
+
+def test_direct_429_sends_one_request_and_rests_the_board(monkeypatch):
+    calls = []
+
+    def fake_send(self, request, **kwargs):
+        calls.append(request.url)
+        return _Resp429()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    url = "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/jobs"
+    first = _send("POST", url, json={})
+    second = _send("POST", url, json={})
+    assert first.status_code == 429 and second.status_code == 429
+    assert len(calls) == 1  # the second was answered locally, nothing sent
+
+
+def test_home_proxy_replaces_the_pool(monkeypatch):
+    import importlib
+    monkeypatch.setenv("WORKDAY_PROXY_URLS", "http://dead1:1,http://dead2:2")
+    monkeypatch.setenv("WORKDAY_HOME_PROXY_URL", "http://127.0.0.1:3128")
+    try:
+        reloaded = importlib.reload(scrapers)
+        assert reloaded._WORKDAY_PROXIES == ["http://127.0.0.1:3128"]
+    finally:
+        monkeypatch.delenv("WORKDAY_HOME_PROXY_URL")
+        monkeypatch.delenv("WORKDAY_PROXY_URLS")
+        importlib.reload(scrapers)

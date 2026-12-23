@@ -1,0 +1,18 @@
+# ProBook: Workday-only HTTPS proxy on 127.0.0.1:3128 (scripts/workday_home_proxy.py).
+# Install: replace __USER__ and __DIR__ (the folder holding workday_home_proxy.py), then
+#   sudo install -m 644 workday-home-proxy.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now workday-home-proxy
+[Unit]
+Description=Workday-only HTTPS proxy for the job tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+ExecStart=/usr/bin/python3 __DIR__/workday_home_proxy.py --host 127.0.0.1 --port 3128 --log-every 3600
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

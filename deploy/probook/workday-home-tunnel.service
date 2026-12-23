@@ -1,0 +1,20 @@
+# ProBook: keep a reverse tunnel so the Oracle server's 127.0.0.1:3128 reaches
+# the ProBook's Workday-only proxy. Uses a key that the server only allows to
+# open that one forward (see the authorized_keys line in the deploy brief).
+# Install: replace __USER__ and __KEY__ (private key path), then
+#   sudo install -m 644 workday-home-tunnel.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now workday-home-tunnel
+[Unit]
+Description=Reverse tunnel: Oracle 127.0.0.1:3128 -> ProBook Workday proxy
+After=network-online.target workday-home-proxy.service
+Wants=network-online.target
+Requires=workday-home-proxy.service
+
+[Service]
+User=__USER__
+ExecStart=/usr/bin/ssh -N -i __KEY__ -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -R 127.0.0.1:3128:127.0.0.1:3128 ubuntu@170.9.227.112
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

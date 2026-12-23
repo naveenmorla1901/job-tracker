@@ -182,9 +182,15 @@ def _curl(url, body, headers):
     return int(status or 0), text
 
 
+_LAST_HEADERS = {}
+
+
 def _py(url, body, headers):
+    _LAST_HEADERS.clear()
     try:
         r = requests.post(url, data=body.encode(), headers=headers, timeout=30)
+        _LAST_HEADERS.update({k: r.headers.get(k) for k in ("Retry-After", "Server")
+                              if r.headers.get(k)})
         return r.status_code, r.text
     except requests.RequestException as exc:
         return 0, str(exc)
@@ -194,8 +200,8 @@ def _pick_failing(api, args):
     watches = api.watches()
     names = set(args.titles.split(",")) if args.titles else None
     picked = [(u, w) for u, w in sorted(watches.items(), key=lambda kv: kv[1].get("title") or "")
-              if w.get("last_error") and not w.get("paused")
-              and (names is None or w.get("title") in names)]
+              if (names is not None and w.get("title") in names)
+              or (names is None and w.get("last_error") and not w.get("paused"))]
     if not names:
         # one per cluster first, so a cluster-wide limit shows up
         seen, spread = set(), []
@@ -216,14 +222,18 @@ def cmd_probe(api, args):
         browser = browser_headers(url)
         cd_headers = {"User-Agent": args.ua or CD_DEFAULT_UA, **(watch.get("headers") or {})}
         print(f"\n{summary.get('title')} ({cluster_of(url)})  {url}")
-        for label, send, headers in (("a curl + browser headers", _curl, browser),
-                                     ("b python + browser headers", _py, browser),
-                                     ("c python like changedetection", _py, cd_headers)):
+        ways = (("a curl + browser headers", _curl, browser),
+                ("b python + browser headers", _py, browser),
+                ("c python like changedetection", _py, cd_headers))
+        if args.browser_only:
+            ways = ways[1:2]
+        for label, send, headers in ways:
             if not first:
                 time.sleep(args.gap)
             first = False
             status, text = send(url, body, headers)
-            print(f"  {label:32s} HTTP {status:3d}  {classify_reply(status, text)}")
+            extra = f"  {dict(_LAST_HEADERS)}" if send is _py and status != 200 and _LAST_HEADERS else ""
+            print(f"  {label:32s} HTTP {status:3d}  {classify_reply(status, text)}{extra}")
 
 
 def cmd_recheck(api, args):
@@ -302,6 +312,8 @@ def main(argv=None):
         p.add_argument("--titles", help="comma-separated watch titles instead of picking")
         if name == "probe":
             p.add_argument("--ua", help="changedetection's user agent if it isn't the default")
+            p.add_argument("--browser-only", action="store_true",
+                           help="one request per board: python with browser headers")
     fix = sub.add_parser("set-headers")
     fix.add_argument("--dry-run", action="store_true")
     fix.add_argument("--backup", default="/tmp/cddiag/headers_backup.json",

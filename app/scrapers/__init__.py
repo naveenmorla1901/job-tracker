@@ -62,8 +62,9 @@ WORKDAY_USER_AGENT = os.getenv(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 )
-# Without working proxies every Workday request leaves from the server's own
-# address. Space those out one at a time across all workers (in addition to
+# Without a proxy pool every Workday request leaves from one address (the
+# server's own, or a single proxy such as WORKDAY_HOME_PROXY_URL). Space those
+# out one at a time across all workers (in addition to
 # WORKDAY_REQUESTS_PER_SECOND) so the boards see a slow, steady visitor
 # instead of a burst. 0 turns this off.
 _WORKDAY_DIRECT_GAP = max(0.0, float(os.getenv("WORKDAY_DIRECT_GAP_SECONDS", "5")))
@@ -123,6 +124,14 @@ _WORKDAY_PROXIES = _parse_workday_proxies(
         filter(None, (os.getenv("WORKDAY_PROXY_URLS"), os.getenv("WORKDAY_PROXY_URL")))
     )
 )
+# WORKDAY_HOME_PROXY_URL sends every Workday request through one exit of your
+# own, such as a tunnel to a home machine (http://127.0.0.1:3128 on the
+# server), in place of the paid pool. Workday treats a home address far better
+# than a cloud one. Set in ~/.job_tracker/workday_home_proxy.env or the service
+# environment; deploys never write it.
+_WORKDAY_HOME_PROXY = (os.getenv("WORKDAY_HOME_PROXY_URL") or "").strip()
+if _WORKDAY_HOME_PROXY:
+    _WORKDAY_PROXIES = [_WORKDAY_HOME_PROXY]
 # Proxies recover from a 429 at very different speeds: the production probe
 # (scripts/probe_workday_proxies.py) saw one answer again after 30s while
 # others were still throttled after 5 minutes. Parking every proxy for the same
@@ -589,8 +598,19 @@ def _workday_is_blocked(host):
     return _workday_blocked_until.get(host, 0.0) > time.monotonic()
 
 
-def _workday_note_rate_limit(host):
-    _workday_blocked_until[host] = time.monotonic() + _WORKDAY_429_COOLDOWN
+def _retry_after_seconds(response):
+    """Seconds from a Retry-After header (number form), or 0."""
+    try:
+        value = (getattr(response, "headers", None) or {}).get("Retry-After")
+        return max(0.0, float(value)) if value not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _workday_note_rate_limit(host, response=None):
+    """Skip this board for the cooldown, or longer if Workday asked for longer."""
+    wait = max(_WORKDAY_429_COOLDOWN, _retry_after_seconds(response))
+    _workday_blocked_until[host] = time.monotonic() + wait
 
 
 def set_workday_budget(
@@ -924,10 +944,9 @@ def _install_http_retries():
                     return cooldown_response(request)
                 if workday:
                     browser_headers_for_workday(request)
-                    goes_direct = not (
-                        _WORKDAY_PROXIES and not _workday_proxy_disabled and not direct_fallback
-                    )
-                    _wait_for_workday_slot(direct=goes_direct)
+                    # Direct, or through the one proxy there is: every request
+                    # comes from a single address, so space them out.
+                    _wait_for_workday_slot(direct=not use_pool)
                 slots = _workday_slots if workday else None
                 if slots is not None:
                     slots.acquire()
@@ -1018,7 +1037,7 @@ def _install_http_retries():
                         break
                     direct_fallback = True
                     continue
-                _workday_note_rate_limit(host)
+                _workday_note_rate_limit(host, response)
                 break
             if workday and in_run and response.status_code == 200:
                 if is_page:
@@ -1044,9 +1063,16 @@ def _install_http_retries():
         self._workday_pool_adapter = ScraperAdapter(max_retries=pool_retry)
 
     def get_adapter_with_pool(self, url):
-        """Use the no-429-retry adapter only for pooled Workday requests."""
+        """Workday requests never get the adapter's quick 429 retry.
+
+        urllib3 retries a 429 inside one send (0s, 4s, 8s, 16s), past the
+        spacing above, so a board that just refused us got four more requests
+        in half a minute. The adapter already handles a 429 itself: it rotates
+        to another proxy in a pool, and otherwise rests the board for
+        WORKDAY_429_COOLDOWN_SECONDS (longer if Workday sends Retry-After).
+        """
         host = urlparse(url).hostname or ""
-        if len(_WORKDAY_PROXIES) > 1 and host.endswith(_WORKDAY_HOSTS):
+        if host.endswith(_WORKDAY_HOSTS):
             return self._workday_pool_adapter
         return original_get_adapter(self, url)
 
