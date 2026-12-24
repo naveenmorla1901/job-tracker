@@ -17,7 +17,7 @@ echo "Setting up PostgreSQL..."
 if ! sudo -u postgres psql -lqt | cut -d \| -f 1 | grep -qw job_tracker; then
   echo "Creating database..."
   sudo -u postgres psql -c "CREATE DATABASE job_tracker;"
-  sudo -u postgres psql -c "CREATE USER job_tracker WITH PASSWORD 'job_tracker_password';"
+  sudo -u postgres psql -c "CREATE USER job_tracker WITH PASSWORD '$(openssl rand -hex 24)';"
   sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE job_tracker TO job_tracker;"
 else
   echo "Database already exists."
@@ -26,8 +26,12 @@ fi
 # Create .env file if it doesn't exist
 if [ ! -f .env ]; then
   echo "Creating .env file..."
+  # Make a random database password and set it on the postgres user,
+  # so no password is kept in this repository.
+  DB_PASSWORD="$(openssl rand -hex 24)"
+  sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '${DB_PASSWORD}';"
   cat > .env << EOF
-DATABASE_URL=postgresql://postgres:1901@localhost/job_tracker
+DATABASE_URL=postgresql://postgres:${DB_PASSWORD}@localhost/job_tracker
 ENVIRONMENT=production
 EOF
 fi

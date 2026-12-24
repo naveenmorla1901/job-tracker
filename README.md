@@ -74,7 +74,7 @@ pip install -r requirements.txt
 4. Configure the database
 ```bash
 # Create a .env file with your database credentials
-echo "DATABASE_URL=postgresql://postgres:1901@localhost/job_tracker" > .env
+echo "DATABASE_URL=postgresql://postgres:YOUR_DB_PASSWORD@localhost/job_tracker" > .env
 ```
 
 5. Initialize the database

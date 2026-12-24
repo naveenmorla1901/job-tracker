@@ -1,3 +1,5 @@
+import os
+
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 
@@ -5,7 +7,7 @@ from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 conn = psycopg2.connect(
     dbname='postgres',
     user='postgres',
-    password='1901',
+    password=os.environ.get('POSTGRES_PASSWORD', ''),
     host='localhost'
 )
 conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
