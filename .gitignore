@@ -88,3 +88,16 @@ htmlcov/
 *~
 .#*
 \#*\#
+
+# Secrets: never commit these
+.env.*
+!.env.sample
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+deployment_key*
+*_deploy_key*
+service_account*.json
+credentials*.json

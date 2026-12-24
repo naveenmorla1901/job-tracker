@@ -32,7 +32,7 @@ alembic upgrade head
 alembic revision --autogenerate -m "description"
 ```
 
-**Environment**: copy `.env` with `DATABASE_URL=postgresql://postgres:1901@localhost/job_tracker`. Tests use `ENVIRONMENT=test` and SQLite by default (`DATABASE_URL` in `pytest.ini`).
+**Environment**: copy `.env` with `DATABASE_URL=postgresql://postgres:YOUR_DB_PASSWORD@localhost/job_tracker`. Tests use `ENVIRONMENT=test` and SQLite by default (`DATABASE_URL` in `pytest.ini`).
 
 ## Daily Job Portal Maintenance
 

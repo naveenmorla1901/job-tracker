@@ -3,6 +3,7 @@ Configuration settings for the Job Tracker application
 """
 import os
 from pathlib import Path
+from urllib.parse import quote_plus
 from dotenv import load_dotenv
 # from app.config import SQLALCHEMY_DATABASE_URL as SQLALCHEMY_DATABASE_URL
 # Load environment variables from .env file
@@ -14,7 +15,15 @@ ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
 DEBUG = ENVIRONMENT == "development"
 
 # Database settings - with fallback to SQLite for tests if PostgreSQL unavailable
-DEFAULT_DB_URL = "postgresql://postgres:1901@localhost/job_tracker"
+# No password lives in the code. Set DATABASE_URL in .env (see .env.sample),
+# or set POSTGRES_PASSWORD (and optionally POSTGRES_USER/HOST/PORT/DB).
+_pg_user = os.getenv("POSTGRES_USER", "postgres")
+_pg_password = os.getenv("POSTGRES_PASSWORD", "")
+_pg_host = os.getenv("POSTGRES_HOST", "localhost")
+_pg_port = os.getenv("POSTGRES_PORT", "5432")
+_pg_db = os.getenv("POSTGRES_DB", "job_tracker")
+_pg_auth = f"{_pg_user}:{quote_plus(_pg_password)}" if _pg_password else _pg_user
+DEFAULT_DB_URL = f"postgresql://{_pg_auth}@{_pg_host}:{_pg_port}/{_pg_db}"
 
 if ENVIRONMENT == "test":
     # Use provided DATABASE_URL or SQLite for testing
