@@ -101,6 +101,7 @@ def test_run_visit_builds_the_command_and_reads_the_summary():
     env = seen["env"]
     assert env["WORKDAY_DIRECT_GAP_SECONDS"] == "30"
     assert env["WORKDAY_PROXY_URLS"] == "" and env["WORKDAY_MAX_CONCURRENCY"] == "1"
+    assert env["WORKDAY_TRANSPORT"] == lane.TRANSPORT == "curl"
 
 
 def test_run_visit_reports_crashes_and_timeouts():
