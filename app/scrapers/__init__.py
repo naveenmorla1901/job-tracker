@@ -733,6 +733,18 @@ def workday_job_key(url):
     return _job_key(url)
 
 
+def _workday_use_curl():
+    """WORKDAY_TRANSPORT=curl and curl is installed (otherwise python requests, as before)."""
+    from app.scrapers import workday_curl as _wc
+
+    if _wc.transport() != "curl":
+        return False
+    if not _wc.curl_available():
+        logger.warning("WORKDAY_TRANSPORT=curl but curl is not installed; using python requests")
+        return False
+    return True
+
+
 def _install_http_retries():
     """Retry transient failures for every HTTPS request the scrapers make.
 
@@ -751,6 +763,8 @@ def _install_http_retries():
     from requests.adapters import HTTPAdapter
     from urllib.parse import urlparse
     from urllib3.util.retry import Retry
+
+    from app.scrapers import workday_curl
 
     if getattr(requests.Session, "_scraper_retries_installed", False):
         return
@@ -955,7 +969,10 @@ def _install_http_retries():
                     if pool_mode:
                         send_kwargs["timeout"] = _proxy_timeout(kwargs["timeout"])
                 try:
-                    response = super().send(request, **send_kwargs)
+                    if workday and chosen is None and _workday_use_curl():
+                        response = workday_curl.curl_send(request, send_kwargs.get("timeout"))
+                    else:
+                        response = super().send(request, **send_kwargs)
                 except requests.exceptions.ProxyError as exc:
                     if chosen is None:
                         raise

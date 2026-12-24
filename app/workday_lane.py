@@ -54,6 +54,7 @@ REST_MAX_SECONDS = float(os.getenv("WORKDAY_LANE_REST_MAX_SECONDS", "3600"))
 VISIT_TIMEOUT_SECONDS = float(os.getenv("WORKDAY_LANE_VISIT_TIMEOUT_SECONDS", "1800"))
 DAYS_BACK = int(os.getenv("WORKDAY_LANE_DAYS", "7"))
 RECENT_VISITS = 50
+TRANSPORT = os.getenv("WORKDAY_LANE_TRANSPORT", "curl").strip().lower() or "requests"
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +146,9 @@ def run_visit(board: str, queries: Sequence[str], runner: Callable = subprocess.
     # (not unset) so the tracker's .env can't fill them back in.
     env["WORKDAY_PROXY_URLS"] = ""
     env["WORKDAY_PROXY_URL"] = ""
+    # The Dec 24 fetch lab: curl was refused least from the server
+    # (app/scrapers/workday_curl.py). WORKDAY_LANE_TRANSPORT=requests goes back.
+    env["WORKDAY_TRANSPORT"] = TRANSPORT
     cmd = [sys.executable, str(ROOT / "scripts" / "run_one_scraper.py"), board,
            "--days", str(days), "--roles", "|".join(queries), "--json"]
     try:
@@ -209,8 +213,8 @@ def step(state: dict, boards: Sequence[str], queries: Sequence[str],
 
 def run_loop(path: Path = STATE_FILE, once: bool = False) -> None:
     boards, queries = workday_boards(), workday_queries()
-    logger.info("Workday lane: %d boards, %d searches, %d per visit, %ss apart",
-                len(boards), len(queries), QUERIES_PER_VISIT, GAP_SECONDS)
+    logger.info("Workday lane: %d boards, %d searches, %d per visit, %ss apart, via %s",
+                len(boards), len(queries), QUERIES_PER_VISIT, GAP_SECONDS, TRANSPORT)
     visits_before = len(load_state(path).get("recent", []))
     while True:
         state = load_state(path)
