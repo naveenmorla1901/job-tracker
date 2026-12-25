@@ -295,7 +295,9 @@ def test_latest_lists_and_filters_change_detection_finds():
     assert set(by_id) == {"S1", "C1", "N1"}
     assert by_id["C1"]["found_by"] == SOURCE_CHANGEDETECTION
     assert by_id["S1"]["found_by"] is None and by_id["N1"]["found_by"] is None
-    assert everything["source_counts"] == {SOURCE_CHANGEDETECTION: 1}
+    # every known source is counted, those with no rows as 0
+    assert everything["source_counts"][SOURCE_CHANGEDETECTION] == 1
+    assert sum(everything["source_counts"].values()) == 1
 
     only = get_latest_jobs(db=db, source=SOURCE_CHANGEDETECTION, **params)
     assert [j["job_id"] for j in only["jobs"]] == ["C1"]
