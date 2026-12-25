@@ -218,7 +218,8 @@ SPONSORSHIP_FILTERS = (SPONSOR_ANY, SPONSOR_INCLUDED_ONLY, SPONSOR_HIDE_RULED_OU
 
 _SPONSOR_HINT_RE = re.compile(
     r"sponsor|visa|h-?1b|immigration|citizen|green\s*card|clearance|"
-    r"permanent\s+resident|work\s+authori",
+    r"permanent\s+resident|work\s+authori|ts\s*/\s*sci|polygraph|public\s+trust|"
+    r"\busc\b|\bgc\b|\bu\.?s\.?\s+persons?\b|\bitar\b|export\s+control",
     re.I,
 )
 # Split on sentence ends, but not inside "U.S." or "e.g.".
@@ -241,11 +242,32 @@ _NEGATIVE_RES = [
     re.compile(r"\bmust\s+be\s+(?:a\s+)?(?:u\.?s\.?|united\s+states)\s+citizen", re.I),
     re.compile(r"\b(?:u\.?s\.?|united\s+states)\s+citizenship\s+(?:is\s+)?required", re.I),
     re.compile(r"\bcitizens?\s+only\b", re.I),
-    re.compile(r"\b(?:active|current|secret|top\s+secret)\s+(?:security\s+)?clearance", re.I),
-    re.compile(r"\bsecurity\s+clearance\s+(?:is\s+)?required", re.I),
-    re.compile(r"\bts/sci\b", re.I),
     re.compile(r"\bgreen\s*card\s+(?:holders?\s+only|required)", re.I),
+    # "requires U.S. citizenship", "US citizenship is a requirement", "Citizenship: US Citizen required".
+    re.compile(r"\brequir\w*\s+(?:\w+\s+){0,2}(?:u\.?s\.?|united\s+states)\s+citizenship", re.I),
+    re.compile(r"\bcitizenship\b[^.;]{0,30}\b(?:required|requirement|mandatory)\b", re.I),
+    re.compile(r"\b(?:u\.?s\.?|united\s+states)\s+citizens?\s+(?:is\s+|are\s+)?required", re.I),
+    # "Only US Citizens and Green Card holders", "USC/GC only".
+    re.compile(r"\bcitizens?\s+(?:and|or|&|/)\s+(?:green\s*card|permanent\s+residents?|gc)\b", re.I),
+    re.compile(r"\busc\s*(?:/|or|and|&)\s*gc\b|\bgc\s*(?:/|or|and|&)\s*usc\b", re.I),
+    # Export control: "must be a U.S. person (ITAR)".
+    re.compile(r"\b(?:must|required?|requires|only)\b[^.;]{0,40}\bu\.?s\.?\s+persons?\b", re.I),
+    re.compile(r"\bu\.?s\.?\s+persons?\b[^.;]{0,60}\b(?:itar|ear|export)\b", re.I),
 ]
+# Clearance rules are skipped in a sentence that says no clearance is needed.
+_CLEARANCE_RES = [
+    re.compile(r"\b(?:active|current|secret|top\s+secret)\s+(?:\w+\s+){0,2}clearance", re.I),
+    re.compile(r"\bsecurity\s+clearance\s+(?:is\s+)?required", re.I),
+    re.compile(r"\b(?:obtain|maintain|eligib\w*\s+for|hold|possess)\b[^.;]{0,40}\bclearance\b", re.I),
+    re.compile(r"\bpublic\s+trust\b", re.I),
+    re.compile(r"\bts\s*/\s*sci\b", re.I),
+    re.compile(r"\bpolygraph\b", re.I),
+]
+_NO_CLEARANCE_RE = re.compile(
+    r"\b(?:no|not|none|n/a)\b[^.;]{0,30}\bclearance|"
+    r"\bclearance\b[^.;]{0,20}\b(?:not\s+(?:required|needed|necessary)|none|n/a)\b",
+    re.I,
+)
 _POSITIVE_RES = [
     re.compile(
         r"\b(?:will|can|may|able\s+to|happy\s+to|willing\s+to|do|does|we)\s+"
@@ -282,7 +304,8 @@ def detect_sponsorship(description: Optional[str]) -> Tuple[str, Optional[str]]:
     for sentence in _SENTENCE_SPLIT_RE.split(text):
         if not _SPONSOR_HINT_RE.search(sentence):
             continue
-        for pattern in _NEGATIVE_RES:
+        rules = _NEGATIVE_RES if _NO_CLEARANCE_RE.search(sentence) else _NEGATIVE_RES + _CLEARANCE_RES
+        for pattern in rules:
             match = pattern.search(sentence)
             if match:
                 return SPONSORSHIP_NOT_INCLUDED, _evidence(sentence, match)
