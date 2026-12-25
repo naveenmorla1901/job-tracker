@@ -10,4 +10,13 @@ FOUND_BY_KEY = "found_by"
 # changedetection.io watching a Workday board the tracker couldn't scrape.
 SOURCE_CHANGEDETECTION = "changedetection"
 
-SOURCES = (SOURCE_CHANGEDETECTION,)
+# Public Greenhouse / Lever / Ashby boards no tracker scraper reads (app/discovery_feed.py).
+SOURCE_ATS_SWEEP = "ats_sweep"
+
+# Hacker News "Who is hiring?" comments and YC job posts.
+SOURCE_HN = "hn"
+
+# Workable's cross-company job search.
+SOURCE_WORKABLE = "workable"
+
+SOURCES = (SOURCE_CHANGEDETECTION, SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE)

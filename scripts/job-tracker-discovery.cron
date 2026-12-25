@@ -1,0 +1,9 @@
+# Install: sudo install -m 644 -o root scripts/job-tracker-discovery.cron /etc/cron.d/job-tracker-discovery
+# Adds DS/ML/AI jobs from public Greenhouse/Lever/Ashby boards no scraper reads,
+# Hacker News "Who is hiring" and Workable search (app/discovery_feed.py).
+# Hourly at :07 (changedetection sync :17, import :27, prune :47). The script
+# holds a lock, so a slow run never overlaps the next one; it stops starting
+# board checks after 45 minutes.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+7 * * * * ubuntu cd /home/ubuntu/job-tracker && nice -n 10 venv/bin/python scripts/import_discovery.py --max-minutes 45 --show 0 2>&1 | logger -t discovery-import

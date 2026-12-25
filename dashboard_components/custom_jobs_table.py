@@ -14,6 +14,14 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Short tag shown before a title, by raw_data["found_by"] (see app/job_sources.py).
+SOURCE_TAGS = {
+    "changedetection": ("CD", "Found by change detection on a career site the tracker could not scrape"),
+    "ats_sweep": ("NEW SRC", "Found on a public job board no tracker scraper reads"),
+    "hn": ("HN", "Found in Hacker News Who is hiring or a YC job post"),
+    "workable": ("WK", "Found in Workable job search"),
+}
+
 
 def _get_user_by_email(db, email):
     return db.query(User).filter(User.email == email).first()
@@ -185,11 +193,10 @@ def display_custom_jobs_table(df_jobs, sort_by=None, show_first_seen=False,
         already_applied = job_id in applied_ids
 
         title_cell = title
-        if row.get("found_by") == "changedetection":
-            title_cell = (
-                "<span class='tag tag-cd' title='Found by change detection on a career "
-                "site the tracker could not scrape'>CD</span> " + title_cell
-            )
+        source_tag = SOURCE_TAGS.get(row.get("found_by"))
+        if source_tag:
+            label, tip = source_tag
+            title_cell = f"<span class='tag tag-cd' title='{tip}'>{label}</span> " + title_cell
         if new_since_str and str(row.get("first_seen") or "") > new_since_str:
             title_cell = "<span class='tag tag-new'>NEW</span> " + title_cell
         cells = [

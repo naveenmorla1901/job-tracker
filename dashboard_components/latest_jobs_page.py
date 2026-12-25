@@ -37,6 +37,8 @@ SORTS = {"Posted date (newest)": SORT_POSTED, "First seen by tracker": SORT_FIRS
 
 
 CHANGEDETECTION = "changedetection"
+DISCOVERY_CHOICES = {"All sources": None, "Public boards (NEW SRC)": "ats_sweep",
+                     "Hacker News (HN)": "hn", "Workable search (WK)": "workable"}
 
 
 def build_params(hours, families, sort, companies=(), search="", since=None, signal_params=(),
@@ -110,6 +112,11 @@ def display_latest_jobs_page():
         help=("Jobs that changedetection.io saw on Workday career sites the tracker "
               "couldn't scrape. They carry a CD tag in the list."),
     )
+    only_discovery = st.sidebar.selectbox(
+        "Only new-source finds", list(DISCOVERY_CHOICES), index=0, key="latest_only_discovery",
+        help=("Jobs from public boards no scraper reads (NEW SRC), Hacker News (HN) "
+              "or Workable search (WK)."),
+    )
 
     since = baseline if show == SHOW_NEW else None
     if show == SHOW_NEW and baseline is None:
@@ -117,7 +124,8 @@ def display_latest_jobs_page():
 
     params = build_params(WINDOWS[window_label], families, SORTS[sort_label],
                           selected_companies, search, since, signal_params,
-                          source=CHANGEDETECTION if only_changedetection else None)
+                          source=(CHANGEDETECTION if only_changedetection
+                                  else DISCOVERY_CHOICES[only_discovery]))
     data = fetch_data_with_params("jobs/latest", params, timeout=60)
     if data is None:
         st.error("Could not load jobs from the API.")
@@ -130,9 +138,13 @@ def display_latest_jobs_page():
         st.subheader(f"{data.get('total', len(jobs))} jobs · {label}")
         if baseline:
             st.caption(f"Last visit: {format_job_date(baseline.strftime('%Y-%m-%d %H:%M:%S'))}")
-        found = (data.get("source_counts") or {}).get(CHANGEDETECTION, 0)
+        counts = data.get("source_counts") or {}
+        found = counts.get(CHANGEDETECTION, 0)
         if found and not only_changedetection:
             st.caption(f"{found} of these were found by change detection (tagged CD).")
+        extra = {label: counts.get(src, 0) for label, src in DISCOVERY_CHOICES.items() if src}
+        if any(extra.values()) and not DISCOVERY_CHOICES[only_discovery]:
+            st.caption("From new sources: " + ", ".join(f"{n} {label}" for label, n in extra.items() if n) + ".")
     with head_right:
         if st.button("Mark all as seen", key="latest_mark_seen",
                      help="Start the NEW tags and the 'new since last visit' view from now."):
