@@ -19,4 +19,7 @@ SOURCE_HN = "hn"
 # Workable's cross-company job search.
 SOURCE_WORKABLE = "workable"
 
-SOURCES = (SOURCE_CHANGEDETECTION, SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE)
+# Paylocity and BambooHR rows from the free daily job-board-data feed on GitHub.
+SOURCE_OPEN_FEED = "open_feed"
+
+SOURCES = (SOURCE_CHANGEDETECTION, SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE, SOURCE_OPEN_FEED)

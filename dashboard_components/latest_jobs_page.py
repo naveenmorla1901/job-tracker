@@ -38,7 +38,8 @@ SORTS = {"Posted date (newest)": SORT_POSTED, "First seen by tracker": SORT_FIRS
 
 CHANGEDETECTION = "changedetection"
 DISCOVERY_CHOICES = {"All sources": None, "Public boards (NEW SRC)": "ats_sweep",
-                     "Hacker News (HN)": "hn", "Workable search (WK)": "workable"}
+                     "Hacker News (HN)": "hn", "Workable search (WK)": "workable",
+                     "Daily feed (FEED)": "open_feed"}
 
 
 def build_params(hours, families, sort, companies=(), search="", since=None, signal_params=(),

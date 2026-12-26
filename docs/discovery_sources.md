@@ -9,6 +9,7 @@ the Newest DS/ML/AI page with a tag:
 | `ats_sweep` | NEW SRC | every public Greenhouse, Lever and Ashby board in the upstreamit slug list (~33,800 boards after removing the ~700 the scrapers already read) |
 | `hn` | HN | "Ask HN: Who is hiring?" top-level comments (current month) and YC job posts, via the Algolia HN API |
 | `workable` | WK | Workable's cross-company search (jobs.workable.com), US, 6 queries |
+| `open_feed` | FEED | Paylocity and BambooHR rows from the free daily job-board-data feed on GitHub (once a day; Workable and iCIMS rows left out because their dates are unreliable) |
 
 How the sweep stays light: boards that showed a DS/ML/AI title in the last 21 days
 are "hot" and read every run; the rest are read oldest first, at most 3,500 a run,

@@ -20,6 +20,7 @@ SOURCE_TAGS = {
     "ats_sweep": ("NEW SRC", "Found on a public job board no tracker scraper reads"),
     "hn": ("HN", "Found in Hacker News Who is hiring or a YC job post"),
     "workable": ("WK", "Found in Workable job search"),
+    "open_feed": ("FEED", "Found in the free daily job-board feed (Paylocity, BambooHR)"),
 }
 
 

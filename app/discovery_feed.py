@@ -45,10 +45,11 @@ from app.job_sources import (
     FOUND_BY_KEY,
     SOURCE_ATS_SWEEP,
     SOURCE_HN,
+    SOURCE_OPEN_FEED,
     SOURCE_WORKABLE,
 )
 from app.job_signals import NON_US, classify_location
-from app.role_families import classify_family
+from app.role_families import DEFAULT_FAMILIES, classify_family
 
 logger = logging.getLogger("job_tracker.discovery")
 
@@ -67,6 +68,14 @@ BOARD_URLS = {
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
 }
 HN_API = "https://hn.algolia.com/api/v1/search_by_date"
+# github.com/Riley-Dorrington/job-board-data: ~1M ATS postings, refreshed daily.
+# Only platforms whose first_seen dates hold up (checked Dec 24, 2026: every
+# Workable row was "first seen" in the last 3 days and no iCIMS row was, so
+# both are left out) and that no other source here reads. Workday is left out
+# because the tracker's own Workday scrapers store those jobs under other links.
+OPEN_FEED_BASE = "https://raw.githubusercontent.com/Riley-Dorrington/job-board-data/main/data/chunks"
+OPEN_FEED_ATS = ("Paylocity", "BambooHR")
+OPEN_FEED_EVERY_HOURS = 20
 WORKABLE_SEARCH = "https://jobs.workable.com/api/v1/jobs"
 WORKABLE_QUERIES = ("data scientist", "machine learning", "ai engineer", "llm", "mlops",
                     "applied scientist")
@@ -87,6 +96,14 @@ DEFAULT_WORKERS = 6
 
 COLUMBUS_RE = re.compile(r"\bcolumbus\b|dublin,?\s*oh|\bohio\b|,\s*oh\b|westerville|"
                          r"new albany|worthington|grove city|hilliard", re.I)
+# Same idea as the job-feed's title_exclude: hands-on DS / ML / AI roles only,
+# not leadership, product, marketing or entry-level posts that mention AI.
+TITLE_EXCLUDE_RE = re.compile(
+    r"\b(intern|internship|junior|jr|entry[\s-]level|early career|new grad|graduate|co-op|student|"
+    r"director|vice president|vp|svp|evp|head of|chief|principal|staff|manager|"
+    r"professor|faculty|postdoc|clearance|ts/sci|polygraph|sales|account exec\w*|recruit\w*|"
+    r"designer|marketing|seo|content|coordinator|product (manager|lead|owner)|"
+    r"program manager|project manager|analyst|enablement|transformation)\b", re.I)
 REMOTE_RE = re.compile(r"\bremote\b|anywhere|work from home|\bwfh\b|distributed", re.I)
 
 
@@ -390,13 +407,21 @@ def pick_hiring_story(hits: Iterable[dict]) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 def drop_reason(posting: dict, now: datetime, days: float) -> Optional[str]:
     """Why a posting is left out, or None to keep it."""
-    if not classify_family(posting.get("title")):
+    title = posting.get("title") or ""
+    if not any(f in DEFAULT_FAMILIES for f in classify_family(title)):
         return "not DS/ML/AI"
+    if TITLE_EXCLUDE_RE.search(title):
+        return "senior leadership, entry level or non-technical title"
     country = (posting.get("country") or "").upper()
     if country and country not in ("US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"):
         return "outside US"
-    if classify_location(posting.get("location")) == NON_US:
+    location = (posting.get("location") or "").strip()
+    region = classify_location(location)
+    if region == NON_US:
         return "outside US"
+    if (region != "us" and location and not posting.get("remote") and not REMOTE_RE.search(location)
+            and not re.search(r"not specified|n/?a|multiple|various|locations", location, re.I)):
+        return "location not recognised as US"
     posted = posting.get("posted")
     if posted is None:
         return "no posting date"
@@ -437,6 +462,7 @@ class SweepState:
 
     def __init__(self, data: Optional[dict] = None):
         self.boards: Dict[str, dict] = dict((data or {}).get("boards") or {})
+        self.meta: Dict[str, float] = dict((data or {}).get("meta") or {})
 
     @classmethod
     def load(cls, path: Path = STATE_FILE) -> "SweepState":
@@ -449,7 +475,7 @@ class SweepState:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"boards": self.boards}, separators=(",", ":")), encoding="utf-8")
+        tmp.write_text(json.dumps({"boards": self.boards, "meta": self.meta}, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, path)
 
     def entry(self, key: str) -> dict:
@@ -737,6 +763,58 @@ def run_workable(http: Http, result: DiscoveryResult, now: datetime, days: float
             if not token:
                 break
             time.sleep(1.0)
+
+
+def parse_open_feed_row(row: dict) -> Optional[dict]:
+    if not isinstance(row, dict) or row.get("ats") not in OPEN_FEED_ATS:
+        return None
+    url = row.get("url") or ""
+    if not url.startswith("https://"):
+        return None
+    first_seen = parse_when(row.get("first_seen"))
+    updated = parse_when(row.get("updated_at"))
+    posted = min(d for d in (first_seen, updated) if d) if (first_seen or updated) else None
+    location = row.get("location") or ""
+    remote = bool(row.get("remote")) or str(row.get("workplaceType") or "").lower() == "remote"
+    if remote and "remote" not in location.lower():
+        location = (location + " (Remote)").strip()
+    job_id = re.sub(r"[^A-Za-z0-9]+", "-", url.split("://", 1)[1])[-200:]
+    return _posting(SOURCE_OPEN_FEED, str(row["ats"]).lower(), f"feed-{job_id}", row.get("title"),
+                    row.get("company"), location, url, posted, remote=remote)
+
+
+def run_open_feed(http: Http, result: DiscoveryResult, state: SweepState, now: datetime,
+                  days: float = DEFAULT_DAYS, force: bool = False,
+                  every_hours: float = OPEN_FEED_EVERY_HOURS) -> None:
+    """Paylocity and BambooHR postings from the daily feed (about 50 MB, so once a day)."""
+    import gzip
+    import io
+
+    stats = result.stats[SOURCE_OPEN_FEED]
+    now_ts = now.replace(tzinfo=timezone.utc).timestamp()
+    if not force and now_ts - state.meta.get("open_feed", 0) < every_hours * 3600:
+        stats.errors["read less than a day ago"] += 1
+        return
+    status, manifest = http.get(OPEN_FEED_BASE + "/jobs_manifest.json", group="github")
+    if status != 200 or not isinstance(manifest, dict):
+        stats.errors[f"manifest HTTP {status}"] += 1
+        return
+    for name in manifest.get("chunks") or []:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.json\.gz", str(name)):
+            continue
+        try:
+            response = http.session.get(f"{OPEN_FEED_BASE}/{name}", timeout=120)
+            rows = json.load(gzip.GzipFile(fileobj=io.BytesIO(response.content)))
+        except Exception as exc:
+            stats.errors[f"chunk failed ({type(exc).__name__})"] += 1
+            continue
+        stats.checked += 1
+        for row in rows if isinstance(rows, list) else []:
+            posting = parse_open_feed_row(row)
+            if posting:
+                _keep(result, SOURCE_OPEN_FEED, posting, now, days)
+    if stats.checked:
+        state.meta["open_feed"] = now_ts
 
 
 def dedupe_candidates(candidates: List[Candidate]) -> List[Candidate]:

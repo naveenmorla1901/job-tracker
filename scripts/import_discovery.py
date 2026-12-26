@@ -22,9 +22,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app import discovery_feed as d  # noqa: E402
-from app.job_sources import SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE  # noqa: E402
+from app.job_sources import SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_OPEN_FEED, SOURCE_WORKABLE  # noqa: E402
 
-ALL = (SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE)
+ALL = (SOURCE_ATS_SWEEP, SOURCE_HN, SOURCE_WORKABLE, SOURCE_OPEN_FEED)
 
 
 def print_measure(result, counts=None):
@@ -91,6 +91,11 @@ def main(argv=None):
             d.run_workable(http, result, now, days=args.days)
         except Exception as exc:
             result.problems.append(f"workable failed: {exc}")
+    if SOURCE_OPEN_FEED in wanted:
+        try:
+            d.run_open_feed(http, result, state, now, days=args.days, force=args.full)
+        except Exception as exc:
+            result.problems.append(f"open_feed failed: {exc}")
     if SOURCE_ATS_SWEEP in wanted:
         try:
             d.run_sweep(http, result, state, now, days=args.days, workers=args.workers,

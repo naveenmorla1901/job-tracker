@@ -353,3 +353,74 @@ def test_add_candidates_matches_greenhouse_host_variants_and_titles():
     counts = d.add_candidates(db, _cands(), dry_run=True, now=NOW, on_new=new.append)
     assert counts == {"already in tracker": 2} and new == []
     assert db.query(Job).count() == 2
+
+
+# ---------------------------------------------------------------------------
+# Daily feed (Paylocity, BambooHR)
+# ---------------------------------------------------------------------------
+def _feed_rows():
+    return [
+        {"ats": "Paylocity", "title": "Data Scientist", "company": "Tanaq", "location": "Silver Spring, MD",
+         "url": "https://recruiting.paylocity.com/recruiting/Jobs/Details/111",
+         "first_seen": iso(NOW - timedelta(hours=20)), "updated_at": iso(NOW - timedelta(hours=40))},
+        {"ats": "BambooHR", "title": "AI Engineer", "company": "Zen", "location": "", "remote": True,
+         "url": "https://zen.bamboohr.com/careers/41", "first_seen": iso(NOW - timedelta(hours=5))},
+        {"ats": "Workable", "title": "Data Scientist", "url": "https://apply.workable.com/j/X",
+         "first_seen": iso(NOW)},
+        {"ats": "BambooHR", "title": "Machine Learning Engineer", "url": "https://old.bamboohr.com/careers/1",
+         "first_seen": iso(NOW - timedelta(days=30))},
+        {"ats": "Paylocity", "title": "Payroll Clerk", "url": "https://recruiting.paylocity.com/x/2",
+         "first_seen": iso(NOW)},
+    ]
+
+
+def test_parse_open_feed_row_uses_the_earlier_date_and_skips_other_ats():
+    rows = _feed_rows()
+    p = d.parse_open_feed_row(rows[0])
+    assert p["posted"] == NOW - timedelta(hours=40) and p["job_id"].startswith("feed-")
+    assert "Remote" in d.parse_open_feed_row(rows[1])["location"]
+    assert d.parse_open_feed_row(rows[2]) is None
+    assert d.parse_open_feed_row({"ats": "Paylocity", "url": "javascript:x"}) is None
+
+
+def test_run_open_feed_reads_once_a_day():
+    import gzip
+    import io
+    import json as _json
+
+    blob = gzip.compress(_json.dumps(_feed_rows()).encode())
+
+    class Resp:
+        content = blob
+
+    class Session:
+        def get(self, url, timeout=None):
+            assert url.endswith("/jobs_chunk_0.json.gz")
+            return Resp()
+
+    http = FakeHttp({"jobs_manifest.json": (200, {"chunks": ["jobs_chunk_0.json.gz", "../evil"]})})
+    http.session = Session()
+    state = d.SweepState()
+    result = d.DiscoveryResult()
+    d.run_open_feed(http, result, state, NOW)
+    assert sorted(c.company for c in result.candidates) == ["Tanaq", "Zen"]
+    assert all(c.job[FOUND_BY_KEY] == "open_feed" for c in result.candidates)
+    again = d.DiscoveryResult()
+    d.run_open_feed(http, again, state, NOW + timedelta(hours=2))
+    assert again.candidates == [] and again.stats["open_feed"].errors["read less than a day ago"] == 1
+
+
+@pytest.mark.parametrize("title, location, reason", [
+    ("Director, AI Enablement", "Cleveland, OH", "senior leadership, entry level or non-technical title"),
+    ("Product Manager, AI Transformation", "Monroe, WA", "senior leadership, entry level or non-technical title"),
+    ("Digital Marketing and AI Coordinator", "Cincinnati, OH", "senior leadership, entry level or non-technical title"),
+    ("Senior Data Engineer", "Tampa, Florida", "not DS/ML/AI"),
+    ("Data Scientist", "Zagreb", "location not recognised as US"),
+    ("Data Scientist", "Not specified", None),
+    ("AI-First Fullstack Developer, Early Career", "Miami, FL", "senior leadership, entry level or non-technical title"),
+    ("AI Engineer III", "Overland Park, KS", None),
+    ("Senior Machine Learning Engineer", "New York - Remote", None),
+])
+def test_drop_reason_title_and_location_rules(title, location, reason):
+    posting = {"title": title, "location": location, "posted": NOW, "remote": False}
+    assert d.drop_reason(posting, NOW, 3) == reason
