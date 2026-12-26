@@ -89,10 +89,19 @@ HEADERS = {
 DEFAULT_DAYS = 3          # board postings: how old a posting may be
 HN_DAYS = 14              # HN comments: the monthly thread stays useful longer
 HOT_DAYS = 21             # a board stays hot this long after its last DS/ML/AI title
-DEAD_DAYS = 7             # a 404 board rests this long
+HOT_HOURS = 3             # a hot board is read again once it is this old
+DEAD_DAYS = 30            # a 404 board rests this long; each repeat 404 doubles it
+DEAD_MAX_DAYS = 180
 DEFAULT_COLD_HOURS = 12   # every cold board comes round at least this often
-DEFAULT_MAX_COLD = 3500   # cold boards per run (hot ones are always checked)
+DEFAULT_MAX_COLD = 8000   # cold boards per run; the run's time limit usually stops first
 DEFAULT_WORKERS = 6
+
+# Seconds between two requests to the same ATS. Dec 26 full count on Oracle:
+# 8 parallel workers with no spacing got 14,682 Greenhouse and 1,486 Ashby
+# refusals (429). One request per ATS at a time, this far apart, and each 429
+# doubles the gap (up to MAX_PACE_SECONDS) for the rest of the run.
+PACE_SECONDS = {"greenhouse": 0.8, "lever": 0.5, "ashby": 0.8, "workable": 3.0, "hn": 0.5}
+MAX_PACE_SECONDS = 10.0
 
 COLUMBUS_RE = re.compile(r"\bcolumbus\b|dublin,?\s*oh|\bohio\b|,\s*oh\b|westerville|"
                          r"new albany|worthington|grove city|hilliard", re.I)
@@ -103,7 +112,8 @@ TITLE_EXCLUDE_RE = re.compile(
     r"director|vice president|vp|svp|evp|head of|chief|principal|staff|manager|"
     r"professor|faculty|postdoc|clearance|ts/sci|polygraph|sales|account exec\w*|recruit\w*|"
     r"designer|marketing|seo|content|coordinator|product (manager|lead|owner)|"
-    r"program manager|project manager|analyst|enablement|transformation)\b", re.I)
+    r"program manager|project manager|analyst|enablement|transformation|strategy|strategist|"
+    r"evangelist|go-to-market|growth lead)\b", re.I)
 REMOTE_RE = re.compile(r"\bremote\b|anywhere|work from home|\bwfh\b|distributed", re.I)
 
 
@@ -457,12 +467,33 @@ class SweepState:
     """When each board was checked, whether it is hot, and dead boards.
 
     Stored as ``{"boards": {"greenhouse:stripe": {"checked": ts, "hot": ts,
-    "dead_until": ts}}}`` with epoch seconds, so the file stays small.
+    "dead_until": ts, "gone": n}}}`` with epoch seconds, so the file stays small.
+    ``gone`` counts 404s in a row; the rest after the n-th is DEAD_DAYS * 2**(n-1),
+    at most DEAD_MAX_DAYS.
     """
 
     def __init__(self, data: Optional[dict] = None):
         self.boards: Dict[str, dict] = dict((data or {}).get("boards") or {})
         self.meta: Dict[str, float] = dict((data or {}).get("meta") or {})
+        # State written by the first version rested a 404 board 7 days and kept
+        # no count: give those boards the full first rest.
+        for entry in self.boards.values():
+            if entry.get("dead_until") and not entry.get("gone"):
+                entry["gone"] = 1
+                entry["dead_until"] = max(entry["dead_until"], entry.get("checked", 0) + DEAD_DAYS * 86400)
+
+    def mark_gone(self, key: str, now_ts: float) -> None:
+        entry = self.entry(key)
+        entry["gone"] = int(entry.get("gone", 0)) + 1
+        days = min(DEAD_DAYS * 2 ** (entry["gone"] - 1), DEAD_MAX_DAYS)
+        entry["dead_until"] = now_ts + days * 86400
+        entry["checked"] = now_ts
+
+    def mark_alive(self, key: str, now_ts: float) -> None:
+        entry = self.entry(key)
+        entry["checked"] = now_ts
+        entry.pop("dead_until", None)
+        entry.pop("gone", None)
 
     @classmethod
     def load(cls, path: Path = STATE_FILE) -> "SweepState":
@@ -494,7 +525,8 @@ class SweepState:
 
 def plan_boards(slugs: Dict[str, Iterable[str]], covered: Dict[str, Set[str]], state: SweepState,
                 now_ts: float, cold_hours: float = DEFAULT_COLD_HOURS,
-                max_cold: int = DEFAULT_MAX_COLD, full: bool = False) -> Tuple[List[Tuple[str, str]], Counter]:
+                max_cold: int = DEFAULT_MAX_COLD, full: bool = False,
+                hot_hours: float = HOT_HOURS) -> Tuple[List[Tuple[str, str]], Counter]:
     """Boards to check this run as (ats, slug), hot ones first, and why others wait."""
     hot, cold, why = [], [], Counter()
     for ats in SWEEP_ATS:
@@ -507,24 +539,31 @@ def plan_boards(slugs: Dict[str, Iterable[str]], covered: Dict[str, Set[str]], s
             if not full and state.is_dead(key, now_ts):
                 why["resting (board gone)"] += 1
                 continue
-            if full or state.is_hot(key, now_ts):
-                (hot if state.is_hot(key, now_ts) else cold).append((ats, slug))
-                continue
-            if now_ts - state.last_checked(key) >= cold_hours * 3600:
+            age = now_ts - state.last_checked(key)
+            if state.is_hot(key, now_ts):
+                if full or age >= hot_hours * 3600:
+                    hot.append((ats, slug))
+                else:
+                    why["checked recently"] += 1
+            elif full or age >= cold_hours * 3600:
                 cold.append((ats, slug))
             else:
                 why["checked recently"] += 1
-    # oldest check first; boards never checked are interleaved across the ATSs
-    # so no one ATS gets a burst
-    order = Counter()
-    rank = {}
-    for item in cold:
-        rank[item] = order[item[0]]
-        order[item[0]] += 1
-    cold.sort(key=lambda a_s: (state.last_checked(f"{a_s[0]}:{a_s[1]}"), rank[a_s]))
+
+    def interleave(items):
+        # oldest check first; boards with the same age (never checked) take
+        # turns across the ATSs, so the per-ATS pacing keeps all three busy
+        order, rank = Counter(), {}
+        for item in items:
+            rank[item] = order[item[0]]
+            order[item[0]] += 1
+        return sorted(items, key=lambda a_s: (state.last_checked(f"{a_s[0]}:{a_s[1]}"), rank[a_s]))
+
+    hot, cold = interleave(hot), interleave(cold)
     if not full and len(cold) > max_cold:
         why["waiting for a later run"] += len(cold) - max_cold
         cold = cold[:max_cold]
+    why["hot boards due"] += len(hot)
     return hot + cold, why
 
 
@@ -584,28 +623,64 @@ class DiscoveryResult:
 
 
 class Http:
-    """A requests session with retries off, gzip on, and an ATS-wide stop on 429."""
+    """A requests session with retries off and per-ATS pacing.
 
-    def __init__(self, timeout: float = 20, session=None):
+    Requests in one ``group`` (an ATS, "hn", "workable") are spaced at least
+    ``pace[group]`` seconds apart across all threads. A 429 rests the group for
+    Retry-After (60 s to 15 min) and doubles its gap; a call made while the
+    group rests waits for it when ``wait_until`` allows, else returns 429.
+    """
+
+    def __init__(self, timeout: float = 20, session=None, pace: Optional[Dict[str, float]] = None,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time):
         import requests
 
         self.session = session or requests.Session()
         self.session.headers.update(HEADERS)
         self.timeout = timeout
+        self.pace: Dict[str, float] = dict(PACE_SECONDS if pace is None else pace)
+        for group in list(self.pace):
+            env = os.environ.get(f"DISCOVERY_PACE_{group.upper()}")
+            if env:
+                try:
+                    self.pace[group] = max(0.0, float(env))
+                except ValueError:
+                    pass
         self.blocked: Dict[str, float] = {}
+        self.next_slot: Dict[str, float] = {}
+        self.refusals: Counter = Counter()
         self.lock = threading.Lock()
+        self.sleep = sleep
+        self.clock = clock
 
-    def get(self, url: str, params=None, group: str = ""):
+    def _reserve(self, group: str, wait_until: Optional[float]) -> Optional[float]:
+        """Seconds to wait before sending, or None when that would pass wait_until."""
         with self.lock:
-            until = self.blocked.get(group, 0)
-        if until > time.time():
+            now = self.clock()
+            resting = self.blocked.get(group, 0) > now
+            if resting and wait_until is None:
+                return None
+            start = max(now, self.blocked.get(group, 0), self.next_slot.get(group, 0))
+            if wait_until is not None and start > wait_until:
+                return None
+            self.next_slot[group] = start + self.pace.get(group, 0.0)
+            return start - now
+
+    def get(self, url: str, params=None, group: str = "", wait_until: Optional[float] = None):
+        delay = self._reserve(group, wait_until)
+        if delay is None:
             return 429, None
+        if delay > 0:
+            self.sleep(delay)
         response = self.session.get(url, params=params, timeout=self.timeout)
         if response.status_code == 429:
             retry = response.headers.get("Retry-After")
-            wait = float(retry) if retry and retry.isdigit() else 300.0
+            wait = float(retry) if retry and retry.isdigit() else 120.0
             with self.lock:
-                self.blocked[group] = time.time() + min(max(wait, 60.0), 1800.0)
+                self.refusals[group] += 1
+                self.blocked[group] = self.clock() + min(max(wait, 60.0), 900.0)
+                if group in self.pace:
+                    self.pace[group] = min(max(self.pace[group], 0.25) * 2, MAX_PACE_SECONDS)
             return 429, None
         if response.status_code != 200:
             return response.status_code, None
@@ -658,13 +733,17 @@ def run_sweep(http: Http, result: DiscoveryResult, state: SweepState, now: datet
 
     def one(ats_slug):
         ats, slug = ats_slug
-        if deadline and time.time() > deadline:
-            return ats, slug, "time", None
         url = BOARD_URLS[ats].format(slug=quote(slug, safe=""))
-        try:
-            status, data = http.get(url, group=ats)
-        except Exception as exc:
-            return ats, slug, type(exc).__name__, None
+        status, data = "time", None
+        for _ in range(2):  # a board refused with 429 gets one more try after the rest
+            if deadline and time.time() > deadline:
+                return ats, slug, "time", None
+            try:
+                status, data = http.get(url, group=ats, wait_until=deadline)
+            except Exception as exc:
+                return ats, slug, type(exc).__name__, None
+            if status != 429:
+                break
         return ats, slug, status, data
 
     stats = result.stats[SOURCE_ATS_SWEEP]
@@ -677,25 +756,26 @@ def run_sweep(http: Http, result: DiscoveryResult, state: SweepState, now: datet
                 stats.errors["stopped (run time limit)"] += 1
                 continue
             if status == 429:
-                stats.errors[f"{ats} 429 (rested)"] += 1
+                stats.errors[f"{ats} 429, left for a later run"] += 1
                 continue
-            entry = state.entry(key)
             if status in (404, 410):
                 stats.errors[f"{ats} board gone"] += 1
-                entry["dead_until"] = now_ts + DEAD_DAYS * 86400
-                entry["checked"] = now_ts
+                state.mark_gone(key, now_ts)
                 continue
             if status != 200:
                 stats.errors[f"{ats} {status}"] += 1
                 continue
             stats.checked += 1
-            entry["checked"] = now_ts
-            entry.pop("dead_until", None)
+            state.mark_alive(key, now_ts)
+            entry = state.entry(key)
             postings = PARSERS[ats](data, slug)
-            if any(classify_family(p["title"]) for p in postings):
+            if any(f in DEFAULT_FAMILIES for p in postings for f in classify_family(p["title"])):
                 entry["hot"] = now_ts
             for posting in postings:
                 _keep(result, SOURCE_ATS_SWEEP, posting, now, days)
+    for ats in SWEEP_ATS:
+        if http.refusals.get(ats):
+            result.problems.append(f"{ats}: {http.refusals[ats]} refusals (429); gap now {http.pace.get(ats, 0):.1f} s")
 
 
 def run_hn(http: Http, result: DiscoveryResult, now: datetime, days: float = HN_DAYS) -> None:
@@ -762,7 +842,6 @@ def run_workable(http: Http, result: DiscoveryResult, now: datetime, days: float
             token = workable_next_token(data)
             if not token:
                 break
-            time.sleep(1.0)
 
 
 def parse_open_feed_row(row: dict) -> Optional[dict]:

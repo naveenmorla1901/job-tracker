@@ -121,16 +121,18 @@ def test_covered_boards_reads_scraper_files(tmp_path):
 def test_plan_boards_hot_first_then_oldest_cold(tmp_path):
     now_ts = NOW.replace(tzinfo=timezone.utc).timestamp()
     state = d.SweepState({"boards": {
-        "greenhouse:hot": {"hot": now_ts - 3600, "checked": now_ts - 60},
+        "greenhouse:hot": {"hot": now_ts - 4 * 3600, "checked": now_ts - 4 * 3600},
+        "greenhouse:hotnow": {"hot": now_ts - 60, "checked": now_ts - 60},
         "greenhouse:old": {"checked": now_ts - 5 * 86400},
         "greenhouse:recent": {"checked": now_ts - 3600},
         "lever:gone": {"dead_until": now_ts + 3600},
     }})
-    slugs = {"greenhouse": ["hot", "old", "recent", "never", "stripe"], "lever": ["gone"], "ashby": []}
+    slugs = {"greenhouse": ["hot", "hotnow", "old", "recent", "never", "stripe"], "lever": ["gone"], "ashby": []}
     covered = {"greenhouse": {"stripe"}, "lever": set(), "ashby": set()}
     boards, why = d.plan_boards(slugs, covered, state, now_ts, cold_hours=12, max_cold=10)
     assert boards == [("greenhouse", "hot"), ("greenhouse", "never"), ("greenhouse", "old")]
-    assert why["covered by a tracker scraper"] == 1 and why["checked recently"] == 1
+    assert why["covered by a tracker scraper"] == 1 and why["checked recently"] == 2
+    assert why["hot boards due"] == 1
     assert why["resting (board gone)"] == 1
     boards, why = d.plan_boards(slugs, covered, state, now_ts, cold_hours=12, max_cold=1)
     assert boards == [("greenhouse", "hot"), ("greenhouse", "never")]
@@ -169,8 +171,10 @@ class FakeHttp:
     def __init__(self, routes):
         self.routes = routes
         self.calls = []
+        self.refusals = {}
+        self.pace = {}
 
-    def get(self, url, params=None, group=""):
+    def get(self, url, params=None, group="", wait_until=None):
         self.calls.append((url, params))
         for key, value in self.routes.items():
             if key in url:
@@ -199,6 +203,7 @@ def test_run_sweep_marks_hot_and_dead(tmp_path):
     assert sorted(c.job["job_id"] for c in result.candidates) == ["ashby-u-1", "gh-101", "lever-aa-1"]
     assert stats.within_24h == 1 and stats.columbus == 1
     assert state.boards["greenhouse:acmeai"]["hot"] and "dead_until" in state.boards["greenhouse:deadco"]
+    assert state.boards["greenhouse:deadco"]["gone"] == 1
 
 
 HN_STORIES = {"hits": [
@@ -424,3 +429,76 @@ def test_run_open_feed_reads_once_a_day():
 def test_drop_reason_title_and_location_rules(title, location, reason):
     posting = {"title": title, "location": location, "posted": NOW, "remote": False}
     assert d.drop_reason(posting, NOW, 3) == reason
+
+
+
+def test_dead_boards_rest_longer_each_time_and_old_state_is_upgraded():
+    now_ts = NOW.replace(tzinfo=timezone.utc).timestamp()
+    old = d.SweepState({"boards": {"lever:x": {"checked": now_ts, "dead_until": now_ts + 7 * 86400}}})
+    assert old.boards["lever:x"]["gone"] == 1
+    assert old.boards["lever:x"]["dead_until"] == now_ts + 30 * 86400
+    old.mark_gone("lever:x", now_ts)
+    assert old.boards["lever:x"]["dead_until"] == now_ts + 60 * 86400
+    for _ in range(5):
+        old.mark_gone("lever:x", now_ts)
+    assert old.boards["lever:x"]["dead_until"] == now_ts + 180 * 86400
+    old.mark_alive("lever:x", now_ts)
+    assert "gone" not in old.boards["lever:x"] and not old.is_dead("lever:x", now_ts)
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+        self.slept = []
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(round(s, 3))
+        self.t += s
+
+
+class Resp:
+    def __init__(self, status, headers=None):
+        self.status_code = status
+        self.headers = headers or {}
+
+    def json(self):
+        return {"jobs": []}
+
+
+class Seq:
+    def __init__(self, statuses, clock):
+        self.statuses = list(statuses)
+        self.clock = clock
+        self.sent = []
+        self.headers = {}
+
+    def get(self, url, params=None, timeout=None):
+        self.sent.append(self.clock.t)
+        status = self.statuses.pop(0)
+        return Resp(status, {"Retry-After": "90"} if status == 429 else {})
+
+
+def test_http_spaces_requests_per_ats_and_backs_off_after_429():
+    clock = FakeClock()
+    session = Seq([200, 200, 429, 200, 200], clock)
+    http = d.Http(session=session, pace={"greenhouse": 1.0}, sleep=clock.sleep, clock=clock.time)
+    assert http.get("u", group="greenhouse")[0] == 200
+    assert http.get("u", group="greenhouse")[0] == 200
+    assert session.sent == [1000.0, 1001.0]
+    assert http.get("u", group="greenhouse")[0] == 429          # sent at 1002, rests 90 s
+    assert http.pace["greenhouse"] == 2.0 and http.refusals["greenhouse"] == 1
+    assert http.get("u", group="greenhouse")[0] == 429          # no wait allowed: refused at once
+    assert len(session.sent) == 3
+    assert http.get("u", group="greenhouse", wait_until=2000)[0] == 200   # waits out the rest
+    assert session.sent[-1] == 1092.0
+    assert http.get("u", group="greenhouse", wait_until=1093)[0] == 429   # next slot 1094 is too late
+    assert len(session.sent) == 4
+
+
+def test_strategy_and_growth_titles_are_dropped():
+    for title in ("AI Strategy Lead", "Lifecycle & Agentic Growth Lead", "GenAI Evangelist"):
+        assert d.drop_reason({"title": title, "location": "Remote", "posted": NOW}, NOW, 3) \
+            == "senior leadership, entry level or non-technical title"
