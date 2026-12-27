@@ -41,6 +41,23 @@ def parse_posted_date(value):
     return None
 
 
+def trusted_posted_date(value, now=None):
+    """``parse_posted_date`` unless the date is in the future.
+
+    A board ahead of UTC can publish tomorrow's date, so one day ahead is
+    allowed. Anything later is a slip (a closing date read as the posting
+    date, a bad time zone) and would keep the job inside every "posted in
+    the last N hours" window until that day came; treat it as unknown.
+    """
+    posted = parse_posted_date(value)
+    if posted is None:
+        return None
+    today = (now or datetime.utcnow()).date()
+    if posted > today + timedelta(days=1):
+        return None
+    return posted
+
+
 def resolve_date_posted(value, existing=None, now=None):
     """The ``date_posted`` to store for a job, as a naive UTC datetime.
 
@@ -49,7 +66,7 @@ def resolve_date_posted(value, existing=None, now=None):
     an old posting does not look freshly posted on every scrape. A brand-new
     job with no readable date gets ``now``, the same moment as its first_seen.
     """
-    posted = parse_posted_date(value)
+    posted = trusted_posted_date(value, now)
     if posted is not None:
         return datetime.combine(posted, time.min)
     if existing is not None:

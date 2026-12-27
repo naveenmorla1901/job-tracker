@@ -1249,7 +1249,10 @@ def fetch_bamboohr_jobs(board, roles, days=7):
                 part for part in (location.get("city"), location.get("state")) if part
             ) or "N/A",
             "job_url": f"https://{board}.bamboohr.com/careers/{posting.get('id')}",
-            "date_posted": now.strftime("%Y-%m-%d"),
+            # BambooHR's list has no posting date. Leave it empty so upsert_job
+            # keeps the stored date (first_seen for a new job) instead of
+            # stamping every opening as posted today on every scrape.
+            "date_posted": None,
             "employment_type": posting.get("employmentStatusLabel") or "N/A",
             "description": "N/A",
             "_posted": now,
