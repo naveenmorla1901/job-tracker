@@ -65,13 +65,14 @@ def main(argv=None):
 
     links, postings, dupes = set(), set(), []
     for r in target:
-        link, posting = dupe_keys(r.job_url, r.company, r.job_title, r.location)
-        if (link and link in links) or posting in postings:
+        link, posting = dupe_keys(r.job_url, r.company, r.job_title, r.location, r.date_posted)
+        if (link and link in links) or (posting and posting in postings):
             dupes.append(r)
             continue
         if link:
             links.add(link)
-        postings.add(posting)
+        if posting:
+            postings.add(posting)
     print(f"3 duplicates: {len(dupes)} DS/ML/AI rows would be listed once instead of twice")
     for r in dupes[:8]:
         print(f"   {r.company[:30]} | {r.job_title[:50]} | {(r.location or '')[:30]}")
