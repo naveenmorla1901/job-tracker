@@ -778,3 +778,54 @@ def test_sheet_only_daily_summary_is_logged_once(tmp_path, caplog):
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Job watcher, 2026-12-11")]
     assert len(lines) == 1
     assert "jobs alerted" not in lines[0] and "added to New Jobs" in lines[0]
+
+
+# --------------------------------------------------------------------- time zone on Python 3.8
+# zoneinfo needs Python 3.9+, and the Oracle server runs 3.8. local() used to
+# fall back to UTC silently there, so the 7-22 window ran about 2 AM-6 PM ET.
+@pytest.fixture
+def no_zoneinfo(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "zoneinfo", None)  # "import zoneinfo" now raises ImportError
+
+
+@pytest.mark.parametrize("utc_hour,expected", [(11, False), (12, True), (23, True), (3, True), (4, False)])
+def test_hours_window_in_eastern_time_without_zoneinfo(tmp_path, no_zoneinfo, utc_hour, expected):
+    pytest.importorskip("pytz")
+    cfg = config(tmp_path, FAST_WATCH_HOURS="7-22")
+    assert type(cfg.tz).__module__.startswith("pytz")
+    when = (datetime(2026, 12, 11, utc_hour, tzinfo=timezone.utc) if utc_hour >= 5
+            else datetime(2026, 12, 12, utc_hour, tzinfo=timezone.utc))
+    assert cfg.in_window(when) is expected
+
+
+def test_daylight_saving_without_zoneinfo(tmp_path, no_zoneinfo):
+    pytest.importorskip("pytz")
+    cfg = config(tmp_path)
+    assert cfg.local(datetime(2026, 7, 1, 11, tzinfo=timezone.utc)).hour == 7    # EDT, UTC-4
+    assert cfg.local(datetime(2026, 12, 1, 11, tzinfo=timezone.utc)).hour == 6   # EST, UTC-5
+    # 2026-03-08 is the switch day: 06:59 UTC is 01:59 EST, 07:00 UTC is 03:00 EDT
+    assert cfg.local(datetime(2026, 3, 8, 6, 59, tzinfo=timezone.utc)).strftime("%H:%M") == "01:59"
+    assert cfg.local(datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)).strftime("%H:%M") == "03:00"
+    # the daily summary's day follows New York, not UTC
+    assert cfg.local(datetime(2026, 12, 12, 3, tzinfo=timezone.utc)).strftime("%Y-%m-%d") == "2026-12-11"
+
+
+def test_unknown_time_zone_is_a_check_problem_not_silent_utc(tmp_path, monkeypatch, caplog):
+    import sys
+    monkeypatch.setitem(sys.modules, "zoneinfo", None)
+    monkeypatch.setitem(sys.modules, "pytz", None)
+    with caplog.at_level("ERROR", logger="job_tracker.fast_watch"):
+        cfg = config(tmp_path, SHEET_CONNECTOR_URL=SHEET, SHEET_CONNECTOR_KEY="k")
+    assert cfg.tz is None
+    assert sum("could not be loaded" in r.getMessage() for r in caplog.records) == 1
+    session = FakeSession({SHEET: Resp({"ok": True, "queued": 0})})
+    lines = fast_watch.check_setup(cfg, FastWatcher(cfg, boards=[GH], session=session), session)
+    assert any(l.startswith("PROBLEM time zone America/New_York") for l in lines)
+
+
+def test_check_shows_the_local_time(tmp_path):
+    cfg = config(tmp_path, SHEET_CONNECTOR_URL=SHEET, SHEET_CONNECTOR_KEY="k")
+    session = FakeSession({SHEET: Resp({"ok": True, "queued": 0})})
+    lines = fast_watch.check_setup(cfg, FastWatcher(cfg, boards=[GH], session=session), session)
+    assert any(l.startswith("OK      time zone America/New_York: now ") for l in lines)

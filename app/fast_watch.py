@@ -367,12 +367,15 @@ class FastConfig:
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
 
+        self.tz = load_zone(self.timezone)
+        if self.tz is None:
+            logger.error("Time zone %r could not be loaded; hours, days and the daily summary "
+                         "are read in UTC (see --check)", self.timezone)
+
     def local(self, now_utc: datetime) -> datetime:
-        try:
-            from zoneinfo import ZoneInfo
-            return now_utc.astimezone(ZoneInfo(self.timezone))
-        except Exception:
+        if self.tz is None:
             return now_utc
+        return now_utc.astimezone(self.tz)
 
     def in_window(self, now_utc: datetime) -> bool:
         local = self.local(now_utc)
@@ -381,6 +384,25 @@ class FastConfig:
 
 def _split(value: Optional[str]) -> List[str]:
     return [p.strip() for p in (value or "").split(",") if p.strip()]
+
+
+def load_zone(name: str):
+    """The tzinfo for ``name``, or None.
+
+    zoneinfo needs Python 3.9+ (the Oracle server runs 3.8), so pytz from
+    requirements.txt is the fallback. Both handle daylight saving: an aware
+    UTC time passed to ``astimezone`` comes back in the zone's local time.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pass
+    try:
+        import pytz
+        return pytz.timezone(name)
+    except Exception:
+        return None
 
 
 def _parse_hours(value: str) -> set:
@@ -950,6 +972,12 @@ def check_setup(config: FastConfig, watcher: "FastWatcher", session=requests) ->
     lines.append(f"{'OK' if config.clay_url else 'NOTE':8}Clay webhook {'set' if config.clay_url else 'not set (optional)'}")
     lines.append(f"{'OK' if config.healthcheck_url else 'NOTE':8}health-check URL "
                  f"{'set' if config.healthcheck_url else 'not set (optional; the morning summary still works)'}")
+    if config.tz is None:
+        lines.append(f"PROBLEM time zone {config.timezone} could not be loaded (no zoneinfo or pytz); "
+                     "hours, days and the daily summary would be read in UTC")
+    else:
+        lines.append(f"OK      time zone {config.timezone}: now "
+                     f"{config.local(datetime.now(timezone.utc)).strftime('%a %H:%M')} there")
     lines.append(f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
                  f"{config.timezone}; Workday every {config.workday_every} checks" if config.workday
                  else f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
