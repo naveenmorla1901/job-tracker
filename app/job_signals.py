@@ -85,7 +85,7 @@ NON_US_COUNTRIES = (
     "hong kong", "taiwan", "australia", "new zealand",
     # Regions used instead of a country on global boards.
     "emea", "apac", "latam", "europe", "european union", "asia", "middle east",
-    "africa", "south america", "bundesweit",
+    "africa", "south america", "bundesweit", "eu",
 )
 # Cities and states abroad that boards list without a country. Names shared
 # with US places (Dublin, Vancouver, Melbourne, Cambridge) are left out.
@@ -106,6 +106,21 @@ NON_US_PLACES = (
     "ciudad de méxico", "guadalajara", "monterrey", "são paulo", "sao paulo",
     "bogota", "bogotá", "buenos aires", "santiago, chile", "casablanca",
     "dubai", "abu dhabi", "riyadh", "doha",
+    # Added Dec 27, 2026: seen as "unclear" and so shown in the US + unclear view.
+    "zagreb", "auckland", "wellington", "cairo", "lagos", "abuja", "nairobi", "accra",
+    "kigali", "cape town", "johannesburg", "belgrade", "novi sad", "kyiv", "kiev", "lviv",
+    "kharkiv", "istanbul", "ankara", "taipei", "hanoi", "ho chi minh", "jakarta",
+    "bangkok", "karachi", "lahore", "islamabad", "dhaka", "colombo", "medellín",
+    "medellin", "cdmx", "cebu", "vilnius", "tallinn", "riga", "milan", "milano", "rome",
+    "roma", "turin", "chandigarh", "kochi", "cochin", "jaipur", "indore", "coimbatore",
+    "trivandrum", "thiruvananthapuram", "bhubaneswar", "tbilisi", "yerevan", "almaty",
+    "montevideo", "lima, peru", "quito", "san josé, costa rica", "guatemala city",
+    "brisbane", "perth, wa", "adelaide", "kraków", "wrocław", "wroclaw", "gdansk",
+    "gdańsk", "poznan", "poznań", "lodz", "łódź", "porto", "valencia, spain", "seville",
+    "dublin, ireland", "cork", "galway", "belfast", "glasgow", "bristol", "leeds",
+    "birmingham, uk", "cambridge, uk", "oxford, uk", "copenhagen", "stockholm", "oslo",
+    "helsinki", "vienna, austria", "brussels", "rotterdam", "the hague", "eindhoven",
+    "athens, greece", "nicosia", "limassol", "sliema", "chisinau", "minsk",
 )
 # ISO-3 codes some boards append ("Toronto, ON, CAN"). Upper case only.
 NON_US_ISO3 = {
@@ -137,6 +152,27 @@ _STATE_SUFFIX_RE = re.compile(r"(?:,|-|\(|\s)\s*([A-Za-z]{2})\)?\s*$")
 _PROVINCE_RE = re.compile(
     r",\s*(" + "|".join(sorted(CANADIAN_PROVINCE_CODES)) + r")(?![A-Za-z])"
 )
+
+
+# "Paris, TX", "London, KY": a US town that shares its name with a city
+# abroad, written as "Town, ST". Two-letter codes that are also country codes
+# boards use ("Hyderabad, IN", "Toronto, CA", "Berlin, DE") are left out.
+_TOWN_STATE_RE = re.compile(r"^\s*([A-Za-zÀ-ÿ .'-]+),\s*([A-Z]{2})\s*$")
+_STATE_CODES_ALSO_COUNTRIES = {"IN", "CA", "DE", "AR", "CO", "PA", "IL", "MA", "AL", "ID", "SC"}
+_NON_US_COUNTRY_RE = _words_re(NON_US_COUNTRIES)
+_PLACES_WITH_REGION = {p for p in NON_US_PLACES if "," in p}
+
+
+def _us_town_with_state(raw: str) -> bool:
+    match = _TOWN_STATE_RE.match(raw)
+    if not match:
+        return False
+    code = match.group(2)
+    if code not in US_STATE_CODES or code in _STATE_CODES_ALSO_COUNTRIES:
+        return False
+    if raw.strip().lower() in _PLACES_WITH_REGION:  # "Perth, WA" is Western Australia
+        return False
+    return not _NON_US_COUNTRY_RE.search(match.group(1))
 
 
 def classify_location(location: Optional[str]) -> str:
@@ -180,7 +216,7 @@ def classify_location(location: Optional[str]) -> str:
         strong_us = True
     weak_us = us_city or state_code
 
-    if strong_us:
+    if strong_us or _us_town_with_state(raw):
         return US
     if non_us:
         return NON_US
