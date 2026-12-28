@@ -74,6 +74,36 @@ def test_latest_dedupe_key():
         assert dupe_keys("https://x.com/1", "Acme", "ML", vague, day)[1] is None
 
 
+# Many sites put the job's own id in the link's query. An earlier version of
+# url_key dropped the whole query, so every Hacker News post or every CoreWeave
+# job had one link key, and all but one were hidden.
+def test_link_key_keeps_job_ids_in_the_query():
+    from app.job_dedupe import url_key
+
+    hn = "https://news.ycombinator.com/item?id="
+    assert url_key(hn + "46000001") != url_key(hn + "46000002")
+    cw = "https://www.coreweave.com/careers/job?gh_jid="
+    assert url_key(cw + "4001") != url_key(cw + "4002")
+    adp = "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=abc&jobId="
+    assert url_key(adp + "11") != url_key(adp + "12")
+    # Tracking parameters and parameter order don't make a new link.
+    assert url_key(cw + "4001&gh_src=abc&utm_source=li") == url_key(cw + "4001")
+    assert url_key(adp + "11&lang=en_US") == url_key(
+        "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?lang=en_US&jobId=11&cid=abc")
+    assert url_key("https://jobs.lever.co/acme/1?lever-source=x&ref=y") == url_key("https://jobs.lever.co/acme/1/")
+
+
+def test_collector_keeps_hn_posts_apart():
+    from app import discovery_feed as d
+
+    def hn(item, company):
+        return d.Candidate(company, {"job_url": f"https://news.ycombinator.com/item?id={item}",
+                                     "job_title": "ML Engineer", "location": ""}, {})
+
+    first, second = hn(1, "Acme"), hn(2, "Beta")
+    assert d.dedupe_candidates([first, second]) == [first, second]
+
+
 def test_latest_hides_duplicate_postings():
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("fastapi")

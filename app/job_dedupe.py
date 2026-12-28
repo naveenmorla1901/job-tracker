@@ -4,13 +4,33 @@ Kept free of database and web imports so it can be tested anywhere.
 """
 import re
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 _GREENHOUSE_HOSTS = ("job-boards.greenhouse.io", "boards.greenhouse.io")
 
 
+# Query parameters that only say where a click came from. Everything else in
+# a query is kept, because many sites put the job's own id there
+# (news.ycombinator.com/item?id=, Greenhouse ?gh_jid= on a company's own site,
+# ADP ?jobId=, UKG ?opportunityId=).
+_TRACKING_PARAMS = {
+    "gh_src", "ref", "referer", "referrer", "source", "src", "lever-source",
+    "lever-origin", "lever-via", "fbclid", "gclid", "msclkid", "mc_cid",
+    "mc_eid", "trk", "trackingid", "_hsenc", "_hsmi",
+}
+
+
+def _keep_param(name: str) -> bool:
+    name = name.lower()
+    return not (name.startswith("utm_") or name in _TRACKING_PARAMS)
+
+
 def url_key(url: Optional[str]) -> Optional[str]:
-    """A link without its query, fragment, trailing slash and host spelling."""
+    """A link without tracking parameters, fragment, trailing slash and host spelling.
+
+    The other query parameters stay, sorted, so two links differ when their
+    job ids differ.
+    """
     text = (url or "").strip()
     if not text.lower().startswith(("http://", "https://")):
         return None
@@ -21,9 +41,12 @@ def url_key(url: Optional[str]) -> Optional[str]:
     if host in _GREENHOUSE_HOSTS:
         host = "boards.greenhouse.io"
     path = parts.path.rstrip("/").lower()
-    if not path:
+    params = sorted((k.lower(), v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                    if _keep_param(k))
+    if not path and not params:
         return None
-    return host + path
+    query = urlencode(params)
+    return host + path + ("?" + query if query else "")
 
 
 def _norm(text: Optional[str]) -> str:
