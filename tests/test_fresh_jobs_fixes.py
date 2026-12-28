@@ -55,16 +55,23 @@ def test_future_posting_dates_are_not_trusted():
 
 
 # 4. The newest list showed the same posting twice when two scrapers (or a
-#    scraper and an importer) stored it under different ids.
+#    scraper and an importer) stored it under different ids. Only the same link,
+#    or the same company, title, named place and posting day, counts as one
+#    posting: a company can have several openings with one title in one city.
 def test_latest_dedupe_key():
-    from app.job_dedupe import dupe_keys as _latest_dupe_keys
+    from app.job_dedupe import dupe_keys
 
-    a = _latest_dupe_keys("https://boards.greenhouse.io/acme/jobs/1?gh_src=x", "Acme", "ML Engineer", "NYC")
-    b = _latest_dupe_keys("https://job-boards.greenhouse.io/acme/jobs/1", "ACME", "Other", "NYC")
-    c = _latest_dupe_keys("https://acme.com/careers/9", "acme ", "ml engineer", "nyc")
+    day = datetime(2026, 12, 27)
+    a = dupe_keys("https://boards.greenhouse.io/acme/jobs/1?gh_src=x", "Acme", "ML Engineer", "NYC", day)
+    b = dupe_keys("https://job-boards.greenhouse.io/acme/jobs/1", "ACME", "Other", "NYC", day)
+    c = dupe_keys("https://acme.com/careers/9", "acme, inc.", "ml engineer", "nyc", day)
+    d = dupe_keys("https://acme.com/careers/10", "Acme", "ML Engineer", "NYC", day - timedelta(days=1))
     assert a[0] == b[0]                 # same link, other host spelling
-    assert a[1] == c[1]                 # same company, title and place
-    assert _latest_dupe_keys("", "Acme", "ML", "NYC")[0] is None
+    assert a[1] == c[1]                 # same company, title, place and day
+    assert a[1] != d[1]                 # another day: another opening
+    assert dupe_keys("", "Acme", "ML", "NYC", day)[0] is None
+    for vague in ("N/A", "", "Remote", "United States", "3 Locations", None):
+        assert dupe_keys("https://x.com/1", "Acme", "ML", vague, day)[1] is None
 
 
 def test_latest_hides_duplicate_postings():
@@ -81,20 +88,21 @@ def test_latest_hides_duplicate_postings():
     now = datetime.utcnow()
     today = datetime(now.year, now.month, now.day)
     rows = [
-        ("A1", "Acme", "https://boards.greenhouse.io/acme/jobs/1"),
-        ("gh-1", "Acme", "https://job-boards.greenhouse.io/acme/jobs/1"),   # same link
-        ("A2", "Gamma Inc", "https://gamma.com/2"),
-        ("A3", "Gamma", "https://gamma.com/3?ref=x"),                     # same company+title+place
-        ("B1", "Beta", "https://beta.com/1"),
+        ("A1", "Acme", "https://boards.greenhouse.io/acme/jobs/1", "New York, NY", today),
+        ("gh-1", "Acme", "https://job-boards.greenhouse.io/acme/jobs/1", "New York, NY", today),  # same link
+        ("A2", "Gamma Inc", "https://gamma.com/2", "New York, NY", today),
+        ("A3", "Gamma", "https://gamma.com/3?ref=x", "New York, NY", today),       # same posting
+        ("A4", "Gamma", "https://gamma.com/4", "New York, NY", today - timedelta(days=1)),  # another day
+        ("N1", "Delta", "https://delta.com/1", "N/A", today),
+        ("N2", "Delta", "https://delta.com/2", "N/A", today),                     # place unknown: kept
     ]
-    for job_id, company, url in rows:
-        title = "Data Scientist" if job_id != "B1" else "ML Engineer"
-        db.add(Job(job_id=job_id, job_title=title, location="New York, NY", job_url=url,
-                   company=company, date_posted=today, first_seen=now, is_active=True))
+    for job_id, company, url, place, posted in rows:
+        db.add(Job(job_id=job_id, job_title="Data Scientist", location=place, job_url=url,
+                   company=company, date_posted=posted, first_seen=now, is_active=True))
     db.commit()
     params = dict(hours=72, family=None, company=None, search=None, since=None, sort="posted",
                   location_scope="any", sponsorship="any", level=None, limit=500, offset=0)
-    out = get_latest_jobs(db=db, **params)
-    assert out["total"] == 3
-    assert sorted(j["job_id"] for j in out["jobs"]) in (["A1", "A2", "B1"], ["A2", "B1", "gh-1"],
-                                                       ["A1", "A3", "B1"], ["A3", "B1", "gh-1"])
+    ids = {j["job_id"] for j in get_latest_jobs(db=db, **params)["jobs"]}
+    assert len(ids) == 5
+    assert len(ids & {"A1", "gh-1"}) == 1 and len(ids & {"A2", "A3"}) == 1
+    assert {"A4", "N1", "N2"} <= ids

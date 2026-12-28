@@ -3,7 +3,7 @@
 Kept free of database and web imports so it can be tested anywhere.
 """
 import re
-from typing import Optional, Tuple
+from typing import Optional
 from urllib.parse import urlsplit
 
 _GREENHOUSE_HOSTS = ("job-boards.greenhouse.io", "boards.greenhouse.io")
@@ -35,7 +35,23 @@ def _company(text: Optional[str]) -> str:
     return re.sub(r"[,.]?\s+(inc|llc|ltd|corp|corporation|co)\.?$", "", name)
 
 
+# Places too vague to tell two postings apart.
+_VAGUE_PLACE_RE = re.compile(
+    r"^(n/?a|none|null|-|remote|hybrid|on-?site|united states|usa|us|anywhere|"
+    r"multiple locations|various|\d+ locations?)?$", re.I)
+
+
 def dupe_keys(url: Optional[str], company: Optional[str], title: Optional[str],
-              location: Optional[str]) -> Tuple[Optional[str], Tuple[str, str, str]]:
-    """(link key or None, (company, title, location)) for one row."""
-    return url_key(url), (_company(company), _norm(title), _norm(location))
+              location: Optional[str], posted=None):
+    """(link key or None, (company, title, place, day) or None) for one row.
+
+    A company often has several openings with one title in one city (one per
+    team), so the second key also needs the same posting day, and it is None
+    when the place is missing or too vague to compare.
+    """
+    place = _norm(location)
+    day = posted.date() if hasattr(posted, "date") else posted
+    posting = None
+    if not _VAGUE_PLACE_RE.match(place) and day is not None:
+        posting = (_company(company), _norm(title), place, day)
+    return url_key(url), posting

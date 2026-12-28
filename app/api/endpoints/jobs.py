@@ -584,8 +584,9 @@ def get_latest_jobs(
             continue
         # The same posting stored twice (two scrapers of one board, or a
         # scraper and an importer with different ids) is listed once.
-        link, posting = _latest_dupe_keys(row.job_url, row.company, row.job_title, row.location)
-        if (link and link in seen_links) or posting in seen_postings:
+        link, posting = _latest_dupe_keys(row.job_url, row.company, row.job_title, row.location,
+                                          row.date_posted)
+        if (link and link in seen_links) or (posting and posting in seen_postings):
             continue
         families = [f for f in classify_family(row.job_title) if f in wanted]
         if not families:
@@ -595,7 +596,8 @@ def get_latest_jobs(
             continue
         if link:
             seen_links.add(link)
-        seen_postings.add(posting)
+        if posting:
+            seen_postings.add(posting)
         for name in families:
             family_counts[name] += 1
         if row.found_by in source_counts:
