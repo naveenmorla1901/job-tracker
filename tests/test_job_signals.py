@@ -191,8 +191,17 @@ def _seed(db):
     db.commit()
 
 
+# Since e4e5ebd (Dec 2) the endpoints declare defaults as `= Query(default)`
+# (Python 3.8 has no typing.Annotated). FastAPI fills those in for a request,
+# but a direct call gets the Query object itself, which the filters reject
+# with a 422. Called directly, every query parameter has to be passed.
+FILTER_DEFAULTS = dict(location_scope="any", sponsorship="any", level=None, sort="posted")
+
+
 def _ai_ds(db, **kwargs):
-    return get_ai_ds_jobs(db=db, days=7, category=None, company=None, search=None, **kwargs)
+    params = dict(FILTER_DEFAULTS, days=7, category=None, company=None, search=None)
+    params.update(kwargs)
+    return get_ai_ds_jobs(db=db, **params)
 
 
 def _ids(response):
@@ -228,7 +237,8 @@ def test_jobs_endpoint_filters_before_paginating():
     _seed(db)
     response = get_jobs(
         db=db, role=None, company=None, location=None, employment_type=None,
-        search=None, days=7, limit=1, offset=0, location_scope="us",
+        search=None, days=7, limit=1, offset=0,
+        **dict(FILTER_DEFAULTS, location_scope="us"),
     )
     assert response["total"] == 2
     assert len(response["jobs"]) == 1
@@ -242,8 +252,9 @@ def test_matches_strict_us_scope_drops_unclear_locations():
     common = dict(
         db=db, days=7, min_score=0, us_only=True, include_excluded=False,
         company=None, category=None, search=None, limit=200, offset=0,
+        sponsorship="any", level=None,
     )
-    loose = _ids(get_matching_jobs(**common))
+    loose = _ids(get_matching_jobs(**common, location_scope=None))
     strict = _ids(get_matching_jobs(**common, location_scope="us"))
     assert "UN1" in loose and "IN1" not in loose
     assert "UN1" not in strict

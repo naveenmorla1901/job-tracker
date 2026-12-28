@@ -9,6 +9,7 @@ import logging
 from app.db.database import get_db
 from app.db.models import Job, Role
 from app.db.crud import get_or_create_role
+from app.job_dedupe import dupe_keys as _latest_dupe_keys
 from app.job_sources import FOUND_BY_KEY, SOURCES
 from app.matching import get_matcher
 from app.role_categories import CATEGORIES, classify_title
@@ -577,8 +578,15 @@ def get_latest_jobs(
     jobs_list = []
     family_counts = {name: 0 for name in FAMILIES}
     source_counts = {name: 0 for name in SOURCES}
+    seen_links, seen_postings = set(), set()
     for row in query.order_by(*_order_by(sort)).limit(MAX_LATEST_SCAN).all():
         if not _posted_within(row.date_posted, hours, now):
+            continue
+        # The same posting stored twice (two scrapers of one board, or a
+        # scraper and an importer with different ids) is listed once.
+        link, posting = _latest_dupe_keys(row.job_url, row.company, row.job_title, row.location,
+                                          row.date_posted)
+        if (link and link in seen_links) or (posting and posting in seen_postings):
             continue
         families = [f for f in classify_family(row.job_title) if f in wanted]
         if not families:
@@ -586,6 +594,10 @@ def get_latest_jobs(
         signals = job_signals(row.job_title, row.location, row.description)
         if not signal_filter.accepts(signals):
             continue
+        if link:
+            seen_links.add(link)
+        if posting:
+            seen_postings.add(posting)
         for name in families:
             family_counts[name] += 1
         if row.found_by in source_counts:

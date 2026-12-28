@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
+from app.job_dedupe import url_key
 from app.job_sources import (
     FOUND_BY_KEY,
     SOURCE_ATS_SWEEP,
@@ -900,7 +901,7 @@ def dedupe_candidates(candidates: List[Candidate]) -> List[Candidate]:
     """One candidate per link and per company + title + location."""
     out, urls, keys = [], set(), set()
     for c in candidates:
-        url = (c.job.get("job_url") or "").split("?")[0].rstrip("/").lower()
+        url = url_key(c.job.get("job_url")) or ""
         key = (c.company.lower(), c.job["job_title"].lower(), c.job["location"].lower())
         if (url and url in urls) or key in keys:
             continue

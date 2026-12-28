@@ -11,7 +11,7 @@ from app.company_aliases import COMPANY_ALIASES
 from app.job_sources import FOUND_BY_KEY
 from app.db.models import Job, Role
 from app.db.database import get_db
-from app.job_window import parse_posted_date, resolve_date_posted
+from app.job_window import resolve_date_posted, trusted_posted_date
 
 # Set up logger
 logger = logging.getLogger('job_tracker.crud')
@@ -187,7 +187,7 @@ def upsert_job(db: Session, job_data: Dict[str, Any], company: str, role: Role) 
     # brand new: existing rows keep their stored date, new rows use first_seen.
     now = datetime.utcnow()
     raw_date = job_data.get("date_posted")
-    date_known = parse_posted_date(raw_date) is not None
+    date_known = trusted_posted_date(raw_date, now) is not None
     if not date_known and raw_date not in (None, "", "N/A"):
         logger.debug(f"Unreadable date_posted {raw_date!r} for job {job_id}; keeping the stored or first-seen date.")
     
