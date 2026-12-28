@@ -614,10 +614,17 @@ def test_check_setup_pings_connector_and_flags_gaps(tmp_path):
     assert "sheet connector answers; 4 links in New Jobs" in text
     assert "OUTREACH_NAME" in text and not any(l.startswith("PROBLEM") for l in lines)
 
+    # No channel but a sheet is sheet-only mode, not a problem; the bad key still is.
     bad = config(tmp_path, JOB_ALERTS_CHANNEL="", SHEET_CONNECTOR_URL=SHEET, SHEET_CONNECTOR_KEY="wrong")
     session = FakeSession({SHEET: Resp({"ok": False, "error": "bad key"})})
     lines = fast_watch.check_setup(bad, FastWatcher(bad, boards=[GH], sender=Sent(), session=session), session)
-    assert sum(l.startswith("PROBLEM") for l in lines) == 2
+    assert [l for l in lines if l.startswith("PROBLEM")] == ["PROBLEM sheet connector: sheet connector refused: bad key"]
+    assert any(l.startswith("OK      sheet-only mode") for l in lines)
+
+    # Neither a channel nor a sheet: nothing would ever go out.
+    empty = config(tmp_path, JOB_ALERTS_CHANNEL="")
+    lines = fast_watch.check_setup(empty, FastWatcher(empty, boards=[GH], session=session), session)
+    assert any(l.startswith("PROBLEM nothing to send to") for l in lines)
 
 
 # --------------------------------------------------------------------- priority
@@ -677,3 +684,97 @@ def test_min_score_setting(tmp_path):
     summary = watcher(tmp_path, session, sent, FAST_WATCH_MIN_SCORE="99").run_once()
     assert summary["skipped_low_match"] == 1
     assert sent.messages[0][0].startswith("Low match: ")
+
+
+# --------------------------------------------------------------------- sheet-only mode
+# No alert channel, only the sheet (Naveen's choice, Dec 28). Before this, every
+# handled job counted as "alert not sent" and was queued again on the next
+# passes, so a job the applying agent had already taken out of New Jobs could
+# be queued twice.
+def sheet_only(tmp_path, session, now=NOW, **values):
+    values.setdefault("SHEET_CONNECTOR_URL", SHEET)
+    values.setdefault("SHEET_CONNECTOR_KEY", "k")
+    return FastWatcher(config(tmp_path, JOB_ALERTS_CHANNEL="", **values), boards=[GH],
+                       session=session, now=lambda: now)
+
+
+def _queue_calls(session):
+    return [c for c in session.calls
+            if c[1].startswith(SHEET) and json.loads(c[2]["data"])["action"] == "queue"]
+
+
+def test_sheet_only_queues_a_job_once(tmp_path):
+    routes = {GH_DETAIL: gh_detail("We sponsor visas."), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX")),
+              SHEET: Resp({"ok": True, "status": "added", "row": 2})}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()  # baseline
+    routes[GH_LIST] = gh_list((1, "Data Scientist", "Austin, TX"), (2, "ML Engineer", "Remote - US"))
+    summary = sheet_only(tmp_path, session).run_once()
+    assert summary["queued"] == 1 and summary["alerted"] == 0
+    assert "Acme|2" in fast_watch.handled_keys(tmp_path / "fast.json")
+    for _ in range(3):
+        sheet_only(tmp_path, session).run_once()
+    assert len(_queue_calls(session)) == 1
+
+
+def test_sheet_only_counts_an_already_queued_answer_as_done(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list(),
+              SHEET: Resp({"ok": True, "status": "queued-already"})}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()
+    routes[GH_LIST] = gh_list((3, "Data Scientist", "Ohio"))
+    for _ in range(3):
+        sheet_only(tmp_path, session).run_once()
+    assert len(_queue_calls(session)) == 1
+
+
+def test_sheet_only_retries_only_a_failed_push(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list(), SHEET: RuntimeError("timeout")}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()
+    routes[GH_LIST] = gh_list((4, "Data Scientist", "Ohio"))
+    sheet_only(tmp_path, session).run_once()
+    assert "Acme|4" not in fast_watch.handled_keys(tmp_path / "fast.json")
+    routes[SHEET] = Resp({"ok": True, "status": "added", "row": 2})
+    summary = sheet_only(tmp_path, session).run_once()
+    assert summary["queued"] == 1
+    assert "Acme|4" in fast_watch.handled_keys(tmp_path / "fast.json")
+    sheet_only(tmp_path, session).run_once()
+    assert len(_queue_calls(session)) == 2  # the failed try and the one that worked
+
+
+def test_sheet_only_failed_push_gives_up_after_three_tries(tmp_path):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list(), SHEET: RuntimeError("down")}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()
+    routes[GH_LIST] = gh_list((5, "Data Scientist", "Ohio"))
+    for _ in range(6):
+        sheet_only(tmp_path, session).run_once()
+    assert len(_queue_calls(session)) == fast_watch.MAX_ALERT_TRIES
+
+
+def test_sheet_only_skipped_job_is_not_read_again(tmp_path):
+    routes = {GH_DETAIL: gh_detail("We are unable to sponsor visas for this role."), GH_LIST: gh_list(),
+              SHEET: AssertionError("must not queue")}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()
+    routes[GH_LIST] = gh_list((6, "AI Engineer", "Columbus, OH"))
+    summary = sheet_only(tmp_path, session).run_once()
+    assert summary["skipped_no_sponsor"] == 1
+    sheet_only(tmp_path, session).run_once()
+    details = [c for c in session.calls if c[1].startswith(GH_DETAIL)]
+    assert len(details) == 1
+
+
+def test_sheet_only_daily_summary_is_logged_once(tmp_path, caplog):
+    routes = {GH_DETAIL: gh_detail(""), GH_LIST: gh_list((1, "Data Scientist", "Austin, TX")),
+              SHEET: Resp({"ok": True, "status": "added", "row": 2})}
+    session = FakeSession(routes)
+    sheet_only(tmp_path, session).run_once()
+    day2 = NOW + timedelta(hours=17)
+    with caplog.at_level("INFO", logger="job_tracker.fast_watch"):
+        for _ in range(3):
+            sheet_only(tmp_path, session, now=day2).run_once()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Job watcher, 2026-12-11")]
+    assert len(lines) == 1
+    assert "jobs alerted" not in lines[0] and "added to New Jobs" in lines[0]

@@ -39,8 +39,22 @@ python -m app.fast_watch --once               # one real pass (first one only re
 python -m app.fast_watch --loop               # the service
 ```
 
-Service: copy `job-tracker-fastwatch.service` to `/etc/systemd/system/`, set
+Service: on the Oracle server use `scripts/job-tracker-fastwatch.service` (real user and paths; install steps at its top). Elsewhere copy `job-tracker-fastwatch.service` to `/etc/systemd/system/`, set
 the user and paths, then `sudo systemctl enable --now job-tracker-fastwatch`.
+
+## Sheet-only mode (no phone alerts)
+
+Leave `JOB_ALERTS_CHANNEL` unset and set only `SHEET_CONNECTOR_URL` and
+`SHEET_CONNECTOR_KEY`. Each new job is then handled once: it counts as done as
+soon as the sheet answers (added, already queued, already applied) or the job
+is skipped on purpose (no sponsorship, low match). Only a failed sheet push is
+tried again, on up to 3 passes. Problems and the morning summary go to the
+service log (`journalctl -u job-tracker-fastwatch`). To enter the link and key
+at hidden prompts on the server:
+
+```
+ssh -t oracle "cd /home/ubuntu/job-tracker && venv/bin/python scripts/fastwatch_set_sheet.py"
+```
 
 ## Settings (`~/.job_tracker/alerts.env`)
 
