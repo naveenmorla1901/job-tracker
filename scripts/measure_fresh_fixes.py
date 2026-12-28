@@ -63,19 +63,26 @@ def main(argv=None):
 
     print(f"2 future dates: {future} active rows dated more than a day ahead")
 
-    links, postings, dupes = set(), set(), []
+    links, postings, dupes = {}, {}, []
     for r in target:
         link, posting = dupe_keys(r.job_url, r.company, r.job_title, r.location, r.date_posted)
-        if (link and link in links) or (posting and posting in postings):
-            dupes.append(r)
+        if link and link in links:
+            dupes.append(("link", links[link], r))
+            continue
+        if posting and posting in postings:
+            dupes.append(("posting", postings[posting], r))
             continue
         if link:
-            links.add(link)
+            links[link] = r
         if posting:
-            postings.add(posting)
-    print(f"3 duplicates: {len(dupes)} DS/ML/AI rows would be listed once instead of twice")
-    for r in dupes[:8]:
-        print(f"   {r.company[:30]} | {r.job_title[:50]} | {(r.location or '')[:30]}")
+            postings[posting] = r
+    by_link = sum(1 for kind, _, _ in dupes if kind == "link")
+    print(f"3 duplicates: {len(dupes)} DS/ML/AI rows would be hidden: {by_link} same link, "
+          f"{len(dupes) - by_link} same company+title+place+day")
+    for kind, kept, hidden in dupes[:6]:
+        print(f"   [{kind}] {kept.company[:25]} | {kept.job_title[:40]} | {(kept.location or '')[:25]}")
+        print(f"     kept   {(kept.job_url or '')[:110]}")
+        print(f"     hidden {(hidden.job_url or '')[:110]}")
 
     moves = Counter()
     examples = {}
