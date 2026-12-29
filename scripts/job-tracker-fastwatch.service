@@ -1,0 +1,26 @@
+# Fast watcher (app/fast_watch.py) on the Oracle server: reads the ~470 public
+# Greenhouse, Ashby, Lever and SmartRecruiters boards every 10 min, 7 AM-10 PM ET,
+# and queues new DS/ML/AI postings at row 2 of New Jobs. With no alert channel it
+# runs sheet-only; problems and the daily summary go to: journalctl -u job-tracker-fastwatch
+# Settings: ~/.job_tracker/alerts.env (scripts/fastwatch_set_sheet.py writes the sheet link and key).
+# Install: sudo install -m 644 scripts/job-tracker-fastwatch.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now job-tracker-fastwatch
+# Stop:    sudo systemctl disable --now job-tracker-fastwatch
+[Unit]
+Description=Job Tracker fast watcher (new DS/ML/AI postings to New Jobs within minutes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/job-tracker
+Environment="PYTHONPATH=/home/ubuntu/job-tracker"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/ubuntu/job-tracker/venv/bin/python -m app.fast_watch --loop
+Restart=always
+RestartSec=60
+Nice=10
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target

@@ -367,12 +367,15 @@ class FastConfig:
         self.state_path = Path(get("FAST_WATCH_STATE") or DEFAULT_STATE_FILE).expanduser()
         self.events_path = Path(get("FAST_WATCH_EVENTS") or DEFAULT_EVENTS_FILE).expanduser()
 
+        self.tz = load_zone(self.timezone)
+        if self.tz is None:
+            logger.error("Time zone %r could not be loaded; hours, days and the daily summary "
+                         "are read in UTC (see --check)", self.timezone)
+
     def local(self, now_utc: datetime) -> datetime:
-        try:
-            from zoneinfo import ZoneInfo
-            return now_utc.astimezone(ZoneInfo(self.timezone))
-        except Exception:
+        if self.tz is None:
             return now_utc
+        return now_utc.astimezone(self.tz)
 
     def in_window(self, now_utc: datetime) -> bool:
         local = self.local(now_utc)
@@ -381,6 +384,25 @@ class FastConfig:
 
 def _split(value: Optional[str]) -> List[str]:
     return [p.strip() for p in (value or "").split(",") if p.strip()]
+
+
+def load_zone(name: str):
+    """The tzinfo for ``name``, or None.
+
+    zoneinfo needs Python 3.9+ (the Oracle server runs 3.8), so pytz from
+    requirements.txt is the fallback. Both handle daylight saving: an aware
+    UTC time passed to ``astimezone`` comes back in the zone's local time.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pass
+    try:
+        import pytz
+        return pytz.timezone(name)
+    except Exception:
+        return None
 
 
 def _parse_hours(value: str) -> set:
@@ -474,6 +496,14 @@ def call_connector(action: str, fields: dict, connector_url: str, key: str, sess
     if not answer.get("ok"):
         raise RuntimeError(f"sheet connector refused: {answer.get('error')}")
     return answer
+
+
+_LINK_RE = re.compile(r"https?://\S+")
+
+
+def connector_error(exc: Exception) -> str:
+    """An error from the sheet connector with any link taken out (the connector link is private)."""
+    return _LINK_RE.sub("<link>", str(exc))
 
 
 def queue_to_sheet(url: str, notes: str, connector_url: str, key: str, session=requests,
@@ -571,6 +601,10 @@ class FastWatcher:
                        and b.key not in config.exclude_boards and b.board not in config.exclude_boards]
         self._sender = sender
 
+    def alerts_on(self) -> bool:
+        """False in sheet-only mode: no alert channel set, so New Jobs is the only output."""
+        return self._sender is not None or self.config.alert.enabled
+
     # The alert channel is optional for a dry run.
     def sender(self):
         if self._sender is None and self.config.alert.enabled and not self.dry_run:
@@ -583,7 +617,13 @@ class FastWatcher:
             return True
         sender = self.sender()
         if sender is None:
-            logger.warning("No alert channel set (JOB_ALERTS_CHANNEL); alert not sent: %s", title)
+            # Sheet-only mode: the log is the only place a problem or the daily summary goes.
+            if title == "Job watcher problem":
+                logger.warning("%s: %s", title, text)
+            elif not job.get("job_url"):
+                logger.info("%s: %s", title, text)
+            else:
+                logger.info("%s (%s)", title, job["job_url"])
             return False
         try:
             sender(title, text, [job])
@@ -721,11 +761,16 @@ class FastWatcher:
             event = self._handle(board, job, now, summary, description, match)
             entry = state["boards"][board.key]
             tries = entry.setdefault("alert_tries", {})
-            if event.get("alerted"):
+            # Sheet-only mode: a job is done once the sheet answered or it was skipped on purpose;
+            # only a failed sheet push is tried again.
+            done = event.get("alerted") or (
+                not self.alerts_on() and event.get("queue_status") != "sheet push failed")
+            if done:
                 state["handled"][handled_key] = now.isoformat()
                 tries.pop(job["job_id"], None)
             elif not self.dry_run:
-                # The alert did not go out: read it as new again next pass, up to MAX_ALERT_TRIES passes.
+                # The alert (or, in sheet-only mode, the sheet push) did not go through:
+                # read it as new again next pass, up to MAX_ALERT_TRIES passes.
                 tries[job["job_id"]] = tries.get(job["job_id"], 0) + 1
                 if tries[job["job_id"]] < MAX_ALERT_TRIES:
                     entry["seen"].pop(job["job_id"], None)
@@ -807,7 +852,8 @@ class FastWatcher:
                         summary["queued"] += 1
                 except Exception as exc:
                     event["queue_status"] = "sheet push failed"
-                    summary["problems"].append(f"Sheet push failed for {board.company} {job['job_url']}: {exc}")
+                    summary["problems"].append(
+                        f"Sheet push failed for {board.company} {job['job_url']}: {connector_error(exc)}")
         else:
             event["queue_status"] = "not queued (no sheet connector set)"
 
@@ -873,13 +919,15 @@ class FastWatcher:
             prev = daily[earlier[-1]]
             failing = sorted(f"{k} ({v.get('fails')})" for k, v in state["boards"].items()
                              if v.get("fails", 0) >= self.config.fail_alert_after)
+            alerted = f"{prev.get('alerted', 0)} jobs alerted, " if self.alerts_on() else ""
             text = (f"{prev.get('passes', 0)} checks of {summary['boards']} boards. "
-                    f"{prev.get('alerted', 0)} jobs alerted, {prev.get('queued', 0)} added to New Jobs, "
+                    f"{alerted}{prev.get('queued', 0)} added to New Jobs, "
                     f"{prev.get('skipped_no_sponsor', 0)} skipped for no sponsorship, "
                     f"{prev.get('reposts', 0)} reposts ignored.")
             text += (f"\nBoards failing now: {len(failing)}: " + ", ".join(failing[:10])) if failing else \
                 "\nAll boards answering."
-            if self._send(f"Job watcher, {earlier[-1]}", text, {"job_url": "", "ntfy_tags": "fastwatch"}):
+            sent = self._send(f"Job watcher, {earlier[-1]}", text, {"job_url": "", "ntfy_tags": "fastwatch"})
+            if sent or not self.alerts_on():  # sheet-only mode: logged once, not retried every pass
                 state["summary_sent_for"] = earlier[-1]
         for old in earlier[:-7]:
             daily.pop(old, None)
@@ -905,14 +953,18 @@ def check_setup(config: FastConfig, watcher: "FastWatcher", session=requests) ->
     lines.append("OK      boards: " + ", ".join(f"{n} {a}" for a, n in sorted(by_ats.items())))
     if config.alert.enabled:
         lines.append(f"OK      alert channel: {config.alert.get('JOB_ALERTS_CHANNEL')}")
+    elif config.sheet_url and config.sheet_key:
+        lines.append("OK      sheet-only mode: no alert channel, new jobs go to New Jobs only "
+                     "(problems and the daily summary go to the service log)")
     else:
-        lines.append("PROBLEM no alert channel (set JOB_ALERTS_CHANNEL and NTFY_TOPIC, see docs/job_alerts.md)")
+        lines.append("PROBLEM nothing to send to: set SHEET_CONNECTOR_URL and SHEET_CONNECTOR_KEY "
+                     "(sheet-only) or JOB_ALERTS_CHANNEL and NTFY_TOPIC (see docs/fast_watch.md)")
     if config.sheet_url and config.sheet_key:
         try:
             answer = call_connector("ping", {}, config.sheet_url, config.sheet_key, session)
             lines.append(f"OK      sheet connector answers; {answer.get('queued', '?')} links in New Jobs")
         except Exception as exc:
-            lines.append(f"PROBLEM sheet connector: {exc}")
+            lines.append(f"PROBLEM sheet connector: {connector_error(exc)}")
     else:
         lines.append("NOTE    no SHEET_CONNECTOR_URL/KEY: jobs are alerted but not queued")
     if not (config.outreach_name and config.outreach_pitch):
@@ -920,6 +972,12 @@ def check_setup(config: FastConfig, watcher: "FastWatcher", session=requests) ->
     lines.append(f"{'OK' if config.clay_url else 'NOTE':8}Clay webhook {'set' if config.clay_url else 'not set (optional)'}")
     lines.append(f"{'OK' if config.healthcheck_url else 'NOTE':8}health-check URL "
                  f"{'set' if config.healthcheck_url else 'not set (optional; the morning summary still works)'}")
+    if config.tz is None:
+        lines.append(f"PROBLEM time zone {config.timezone} could not be loaded (no zoneinfo or pytz); "
+                     "hours, days and the daily summary would be read in UTC")
+    else:
+        lines.append(f"OK      time zone {config.timezone}: now "
+                     f"{config.local(datetime.now(timezone.utc)).strftime('%a %H:%M')} there")
     lines.append(f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
                  f"{config.timezone}; Workday every {config.workday_every} checks" if config.workday
                  else f"OK      checks every {config.interval_minutes:g} min, hours {min(config.hours)}-{max(config.hours)} "
