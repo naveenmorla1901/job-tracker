@@ -206,7 +206,13 @@ def _parse_time(value) -> Optional[datetime]:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        return None
+        # Python 3.8 (the Oracle server) only reads 3 or 6 decimal places and "+00:00",
+        # so "…:22.12+00:00" or "…+0000" gave no date and skipped the posting-age screen.
+        try:
+            from dateutil.parser import isoparse
+            parsed = isoparse(str(value))
+        except Exception:
+            return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 

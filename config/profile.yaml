@@ -74,6 +74,34 @@ exclude_titles:
   - coop
   - sdet
   - qa tester
+  # Dec 29: AI-adjacent titles that are not hands-on DS/ML work. They scored 30
+  # with no exclusion, so the fast watcher would queue them into New Jobs.
+  # Kept narrow on purpose: "content understanding" ML roles and marketing
+  # data scientists stay in.
+  - designer
+  - writer
+  - copywriter
+  - writing expert
+  - content writer
+  - content strategist
+  - content creator
+  - marketing specialist
+  - marketing coordinator
+  - product marketing
+  - growth marketing
+  - annotator
+  - annotation
+  - data labeling
+  - labeler
+  - ai trainer
+  - ai training
+  - trainer
+  - tutor
+  - evangelist
+  - developer advocate
+  - developer relations
+  - customer success
+  - deployment strategist
 
 # Hard rejects anywhere in the description.
 exclude_keywords:
