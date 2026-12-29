@@ -134,3 +134,22 @@ def test_run_sweep_reads_harvested_boards(tmp_path):
     d.run_sweep(http, result, d.SweepState(), NOW, scrapers_dir=scrapers, cache_dir=cache, workers=1)
     assert sorted(c.job["job_id"] for c in result.candidates) == ["recruitee-5", "sr-9"]
     assert result.plan_notes["smartrecruiters boards in harvested list"] == 1
+
+
+def test_sample_script_reads_harvested_boards_only(tmp_path, monkeypatch, capsys):
+    import test_discovery_feed as t
+
+    spec = importlib.util.spec_from_file_location(
+        "sample_new_sources", Path(__file__).resolve().parent.parent / "scripts" / "sample_new_sources.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    (tmp_path / "harvest_breezy.json").write_text('{"slugs": {"zeta": {}}}')
+    fake = t.FakeHttp({"https://zeta.breezy.hr/json": (200, [
+        {"id": "p1", "name": "Data Scientist", "published_date": d.utcnow().isoformat() + "Z",
+         "location": {"name": "Columbus, OH", "country": {"id": "US"}}}])})
+    monkeypatch.setattr(d, "Http", lambda: fake)
+    monkeypatch.setattr(d, "covered_boards", lambda: {})
+    sample.sample_harvest(tmp_path, boards=5, days=3)
+    out = capsys.readouterr().out
+    assert "== breezy: 1 boards in list, 1 sampled" in out and "kept (DS/ML/AI, US, <= 3 d) 1" in out
+    assert [c[0] for c in fake.calls] == ["https://zeta.breezy.hr/json"]
