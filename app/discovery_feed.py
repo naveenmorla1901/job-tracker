@@ -62,11 +62,20 @@ CACHE_DIR = HOME / "discovery_cache"
 
 SLUG_BASE = "https://raw.githubusercontent.com/ElliotGbaum/upstreamit/main/data/slugs/"
 SWEEP_ATS = ("greenhouse", "lever", "ashby")
+# Boards with no public slug list: scripts/harvest_board_slugs.py finds their
+# names in the Common Crawl URL index and writes CACHE_DIR/harvest_<ats>.json.
+# With no such file an ATS is simply not swept.
+HARVEST_ATS = ("smartrecruiters", "recruitee", "breezy")
+ALL_SWEEP_ATS = SWEEP_ATS + HARVEST_ATS
 
 BOARD_URLS = {
     "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs",
     "lever": "https://api.lever.co/v0/postings/{slug}?mode=json",
     "ashby": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
+    # first 100 postings, newest first
+    "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100",
+    "recruitee": "https://{slug}.recruitee.com/api/offers/",
+    "breezy": "https://{slug}.breezy.hr/json",
 }
 HN_API = "https://hn.algolia.com/api/v1/search_by_date"
 # github.com/Riley-Dorrington/job-board-data: ~1M ATS postings, refreshed daily.
@@ -101,7 +110,8 @@ DEFAULT_WORKERS = 6
 # 8 parallel workers with no spacing got 14,682 Greenhouse and 1,486 Ashby
 # refusals (429). One request per ATS at a time, this far apart, and each 429
 # doubles the gap (up to MAX_PACE_SECONDS) for the rest of the run.
-PACE_SECONDS = {"greenhouse": 0.8, "lever": 0.5, "ashby": 0.8, "workable": 3.0, "hn": 0.5}
+PACE_SECONDS = {"greenhouse": 0.8, "lever": 0.5, "ashby": 0.8, "workable": 3.0, "hn": 0.5,
+                "smartrecruiters": 1.0, "recruitee": 1.0, "breezy": 1.0}
 MAX_PACE_SECONDS = 10.0
 
 COLUMBUS_RE = re.compile(r"\bcolumbus\b|dublin,?\s*oh|\bohio\b|,\s*oh\b|westerville|"
@@ -138,6 +148,8 @@ def parse_when(value) -> Optional[datetime]:
     text = str(value).strip()
     if text.isdigit():
         return parse_when(int(text))
+    # Recruitee: "2026-12-29 14:05:11 UTC"
+    text = re.sub(r"\s*(UTC|GMT)$", "+00:00", text)
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
@@ -179,11 +191,16 @@ _BOARD_REF_RE = {
     "lever": re.compile(r"(?:jobs\.lever\.co/|api\.lever\.co/v0/postings/)([A-Za-z0-9_.-]+)"),
     "ashby": re.compile(
         r"(?:jobs\.ashbyhq\.com/|posting-api/job-board/|ashby_board\(\s*['\"])([A-Za-z0-9_.%-]+)"),
+    "smartrecruiters": re.compile(
+        r"(?:api\.smartrecruiters\.com/v1/companies/|(?:jobs|careers)\.smartrecruiters\.com/)([A-Za-z0-9_-]+)"),
+    "recruitee": re.compile(r"([a-z0-9-]+)\.recruitee\.com"),
+    "breezy": re.compile(r"([a-z0-9-]+)\.breezy\.hr"),
 }
 
 
 # ats_boards helpers: fetch_greenhouse_jobs("stripe", roles, days)
-_FETCH_CALL_RE = re.compile(r"fetch_(greenhouse|lever|ashby)_jobs\(\s*['\"]([^'\"]+)['\"]")
+_FETCH_CALL_RE = re.compile(
+    r"fetch_(greenhouse|lever|ashby|smartrecruiters|breezy)_jobs\(\s*['\"]([^'\"]+)['\"]")
 
 
 def covered_boards(scrapers_dir: Path = SCRAPERS_DIR) -> Dict[str, Set[str]]:
@@ -192,7 +209,7 @@ def covered_boards(scrapers_dir: Path = SCRAPERS_DIR) -> Dict[str, Set[str]]:
     Scraper module names count too: ``stripe.py`` covers a ``stripe`` board on
     any ATS, which errs towards skipping a board rather than doubling it.
     """
-    covered = {ats: set() for ats in SWEEP_ATS}
+    covered = {ats: set() for ats in ALL_SWEEP_ATS}
     modules = set()
     for path in Path(scrapers_dir).glob("*.py"):
         name = path.stem
@@ -282,7 +299,70 @@ def parse_ashby(data, slug: str) -> List[dict]:
     return out
 
 
-PARSERS = {"greenhouse": parse_greenhouse, "lever": parse_lever, "ashby": parse_ashby}
+def parse_smartrecruiters(data, slug: str) -> List[dict]:
+    out = []
+    for job in (data or {}).get("content") or []:
+        if not isinstance(job, dict) or not job.get("id"):
+            continue
+        loc = job.get("location") if isinstance(job.get("location"), dict) else {}
+        location = loc.get("fullLocation") or ", ".join(
+            str(x) for x in (loc.get("city"), loc.get("region")) if x)
+        remote = bool(loc.get("remote"))
+        if remote and "remote" not in location.lower():
+            location = (location + " (Remote)").strip()
+        company = (job.get("company") or {}).get("name") if isinstance(job.get("company"), dict) else ""
+        out.append(_posting(SOURCE_ATS_SWEEP, "smartrecruiters", f"sr-{job['id']}", job.get("name"),
+                            company or pretty_slug(slug), location,
+                            f"https://jobs.smartrecruiters.com/{slug}/{job['id']}",
+                            parse_when(job.get("releasedDate")), remote=remote,
+                            country=loc.get("country") or "", board=slug))
+    return out
+
+
+def parse_recruitee(data, slug: str) -> List[dict]:
+    out = []
+    for job in (data or {}).get("offers") or []:
+        if not isinstance(job, dict) or not job.get("id"):
+            continue
+        if job.get("status") not in (None, "published"):
+            continue
+        location = job.get("location") or ", ".join(
+            str(x) for x in (job.get("city"), job.get("state_name") or job.get("state_code")) if x)
+        remote = bool(job.get("remote"))
+        if remote and "remote" not in location.lower():
+            location = (location + " (Remote)").strip()
+        out.append(_posting(SOURCE_ATS_SWEEP, "recruitee", f"recruitee-{job['id']}", job.get("title"),
+                            job.get("company_name") or pretty_slug(slug), location,
+                            job.get("careers_url") or f"https://{slug}.recruitee.com/o/{job.get('slug') or job['id']}",
+                            parse_when(job.get("published_at") or job.get("created_at")), remote=remote,
+                            country=job.get("country_code") or job.get("country") or "", board=slug))
+    return out
+
+
+def parse_breezy(data, slug: str) -> List[dict]:
+    out = []
+    for job in data if isinstance(data, list) else []:
+        if not isinstance(job, dict) or not job.get("id"):
+            continue
+        loc = job.get("location") if isinstance(job.get("location"), dict) else {}
+        country = loc.get("country") if isinstance(loc.get("country"), dict) else {}
+        location = loc.get("name") or ", ".join(
+            str(x) for x in (loc.get("city"), (loc.get("state") or {}).get("name")
+                             if isinstance(loc.get("state"), dict) else loc.get("state")) if x)
+        remote = bool(loc.get("is_remote"))
+        if remote and "remote" not in location.lower():
+            location = (location + " (Remote)").strip()
+        company = (job.get("company") or {}).get("name") if isinstance(job.get("company"), dict) else ""
+        out.append(_posting(SOURCE_ATS_SWEEP, "breezy", f"breezy-{job['id']}", job.get("name"),
+                            company or pretty_slug(slug), location,
+                            job.get("url") or f"https://{slug}.breezy.hr/p/{job['id']}",
+                            parse_when(job.get("published_date")), remote=remote,
+                            country=country.get("id") or country.get("name") or "", board=slug))
+    return out
+
+
+PARSERS = {"greenhouse": parse_greenhouse, "lever": parse_lever, "ashby": parse_ashby,
+           "smartrecruiters": parse_smartrecruiters, "recruitee": parse_recruitee, "breezy": parse_breezy}
 
 
 def _first(d: dict, *keys):
@@ -530,7 +610,7 @@ def plan_boards(slugs: Dict[str, Iterable[str]], covered: Dict[str, Set[str]], s
                 hot_hours: float = HOT_HOURS) -> Tuple[List[Tuple[str, str]], Counter]:
     """Boards to check this run as (ats, slug), hot ones first, and why others wait."""
     hot, cold, why = [], [], Counter()
-    for ats in SWEEP_ATS:
+    for ats in ALL_SWEEP_ATS:
         skip = covered.get(ats, set())
         for slug in slugs.get(ats, ()):
             key = f"{ats}:{slug}"
@@ -591,6 +671,27 @@ def load_slug_list(ats: str, fetch_json: Callable[[str], object], cache_dir: Pat
     slugs = data.get("slugs") or {}
     return sorted(s for s, meta in slugs.items()
                   if re.fullmatch(r"[A-Za-z0-9_.%' &-]{1,100}", s) and not (meta or {}).get("dead"))
+
+
+_SUBDOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SR_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+
+
+def valid_harvest_slug(ats: str, slug: str) -> bool:
+    """Slugs that are safe to put in that ATS's URL (a host label, or one path segment)."""
+    if ats == "smartrecruiters":
+        return bool(_SR_SLUG_RE.fullmatch(slug or ""))
+    return bool(_SUBDOMAIN_RE.fullmatch(slug or ""))
+
+
+def load_harvested(ats: str, cache_dir: Path = CACHE_DIR) -> List[str]:
+    """Board slugs from CACHE_DIR/harvest_<ats>.json (scripts/harvest_board_slugs.py); [] if none."""
+    try:
+        data = json.loads((Path(cache_dir) / f"harvest_{ats}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    slugs = data.get("slugs") if isinstance(data, dict) else None
+    return sorted(s for s in (slugs or {}) if isinstance(s, str) and valid_harvest_slug(ats, s))
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +825,9 @@ def run_sweep(http: Http, result: DiscoveryResult, state: SweepState, now: datet
     for ats, items in slugs.items():
         if not items:
             result.problems.append(f"{ats}: no slug list (network or cache)")
+    for ats in HARVEST_ATS:
+        slugs[ats] = load_harvested(ats, cache_dir)
+        result.plan_notes[f"{ats} boards in harvested list"] = len(slugs[ats])
     now_ts = now.replace(tzinfo=timezone.utc).timestamp()
     boards, notes = plan_boards(slugs, covered_boards(scrapers_dir), state, now_ts,
                                 cold_hours=cold_hours, max_cold=max_cold, full=full)
@@ -774,7 +878,7 @@ def run_sweep(http: Http, result: DiscoveryResult, state: SweepState, now: datet
                 entry["hot"] = now_ts
             for posting in postings:
                 _keep(result, SOURCE_ATS_SWEEP, posting, now, days)
-    for ats in SWEEP_ATS:
+    for ats in ALL_SWEEP_ATS:
         if http.refusals.get(ats):
             result.problems.append(f"{ats}: {http.refusals[ats]} refusals (429); gap now {http.pace.get(ats, 0):.1f} s")
 
