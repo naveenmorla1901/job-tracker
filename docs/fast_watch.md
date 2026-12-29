@@ -76,6 +76,7 @@ The alert channel and title filters are the same as docs/job_alerts.md
 | `FAST_WATCH_FAIL_ALERT_AFTER` | `6` | One problem alert after this many failed checks in a row |
 | `FAST_WATCH_HEALTHCHECK_URL` | empty | Pinged after every pass (healthchecks.io alerts you if pings stop) |
 | `FAST_WATCH_WORKERS` | `8` | Boards fetched at once |
+| `FAST_WATCH_PACE_SECONDS` | `0.3` | Least gap between two board reads on the same ATS (all workers together); ~270 Greenhouse boards take about 80 s |
 | `SHEET_CONNECTOR_URL` | empty | The Apps Script web app URL (the one in the extension popup) |
 | `SHEET_CONNECTOR_KEY` | empty | Its key (from `setup()`); sent in the POST body, never the URL |
 | `CLAY_WEBHOOK_URL` | empty | A Clay table's webhook URL |

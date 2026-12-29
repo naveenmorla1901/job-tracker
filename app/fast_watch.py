@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -360,6 +361,10 @@ class FastConfig:
         self.workday_every = max(1, int(get("FAST_WATCH_WORKDAY_EVERY_PASSES", "4")))
         self.workday_search = _split(get("FAST_WATCH_WORKDAY_SEARCH", "data scientist,machine learning"))
         self.workday_workers = max(1, int(get("FAST_WATCH_WORKDAY_WORKERS", "2")))
+        # Seconds between two board reads on the same ATS (all workers together). Greenhouse
+        # refused the collector's unspaced reads with 429s on Dec 26, and this watcher reads
+        # ~270 Greenhouse boards every pass from the same server.
+        self.pace_seconds = max(0.0, float(get("FAST_WATCH_PACE_SECONDS", "0.3")))
         self.pause_after_429 = timedelta(minutes=float(get("FAST_WATCH_429_PAUSE_MINUTES", "120")))
         self.min_score = float(get("FAST_WATCH_MIN_SCORE", "0"))
         self.skip_excluded = get("FAST_WATCH_SKIP_EXCLUDED", "true").lower() in ("1", "true", "yes")
@@ -380,6 +385,28 @@ class FastConfig:
     def in_window(self, now_utc: datetime) -> bool:
         local = self.local(now_utc)
         return local.weekday() in self.days and local.hour in self.hours
+
+
+class Pacer:
+    """Keeps requests to one ATS at least ``gap`` seconds apart across threads."""
+
+    def __init__(self, gap: float, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
+        self.gap = gap
+        self.clock = clock
+        self.sleep = sleep
+        self._lock = threading.Lock()
+        self._next: Dict[str, float] = {}
+
+    def wait(self, group: str) -> None:
+        if self.gap <= 0:
+            return
+        with self._lock:
+            now = self.clock()
+            start = max(now, self._next.get(group, 0.0))
+            self._next[group] = start + self.gap
+        if start > now:
+            self.sleep(start - now)
 
 
 def _split(value: Optional[str]) -> List[str]:
@@ -600,6 +627,7 @@ class FastWatcher:
                        if (b.ats in config.only_ats or b.ats == "workday")
                        and b.key not in config.exclude_boards and b.board not in config.exclude_boards]
         self._sender = sender
+        self.pacer = Pacer(config.pace_seconds)
 
     def alerts_on(self) -> bool:
         """False in sheet-only mode: no alert channel set, so New Jobs is the only output."""
@@ -653,6 +681,7 @@ class FastWatcher:
         feeds, workday = self._due(state or {"boards": {}}, now)
 
         def one(board: Board):
+            self.pacer.wait(board.ats)
             try:
                 return board.key, (fetch_board(board, self.session, self.config.workday_search, now), None)
             except Exception as exc:

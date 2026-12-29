@@ -829,3 +829,33 @@ def test_check_shows_the_local_time(tmp_path):
     session = FakeSession({SHEET: Resp({"ok": True, "queued": 0})})
     lines = fast_watch.check_setup(cfg, FastWatcher(cfg, boards=[GH], session=session), session)
     assert any(l.startswith("OK      time zone America/New_York: now ") for l in lines)
+
+
+# --------------------------------------------------------------------- pacing
+def test_pacer_spaces_one_ats_and_leaves_others_alone():
+    clock = [100.0]
+    slept = []
+
+    def sleep(seconds):
+        slept.append(round(seconds, 3))
+
+    pacer = fast_watch.Pacer(0.3, clock=lambda: clock[0], sleep=sleep)
+    for _ in range(3):
+        pacer.wait("greenhouse")
+    pacer.wait("lever")
+    assert slept == [0.3, 0.6]  # second and third Greenhouse reads wait; Lever goes at once
+
+
+def test_board_reads_go_through_the_pacer(tmp_path):
+    session = FakeSession({"https://boards-api.greenhouse.io": gh_list(),
+                           "https://api.ashbyhq.com": Resp({"jobs": []})})
+    w = watcher(tmp_path, session, boards=(GH, ASH, Board("greenhouse", "beta", "Beta")))
+    seen = []
+    w.pacer.wait = seen.append
+    w.run_once()
+    assert sorted(seen) == ["ashby", "greenhouse", "greenhouse"]
+
+
+def test_pace_setting(tmp_path):
+    assert config(tmp_path).pace_seconds == 0.3
+    assert config(tmp_path, FAST_WATCH_PACE_SECONDS="0").pace_seconds == 0.0
