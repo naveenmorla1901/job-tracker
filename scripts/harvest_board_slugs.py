@@ -1,10 +1,12 @@
-"""Find SmartRecruiters, Recruitee and Breezy job boards in the Common Crawl URL index.
+"""Find Recruitee and Breezy job boards in the Common Crawl URL index.
 
 These ATSs publish a free JSON feed per company but no list of companies, so the
 hourly collector (app/discovery_feed.py) can only sweep boards whose names it
 knows. Common Crawl's public index lists the pages its crawler saw, so the board
 names can be read from page addresses like jobs.smartrecruiters.com/<Company>/...
-or <company>.recruitee.com. Nothing is fetched from the ATSs here; the collector
+or <company>.recruitee.com (SmartRecruiters patterns are kept for a later
+decision, but its API host's robots.txt turns automated readers away, so it
+is not harvested by default). Nothing is fetched from the ATSs here; the collector
 checks each board later and rests the ones that are gone.
 
 Read-only on the index, one request at a time with a pause between requests
@@ -156,7 +158,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return r.text
         raise RuntimeError(f"index busy (HTTP {r.status_code})")
 
+    import urllib.robotparser
+
+    robots = urllib.robotparser.RobotFileParser()
+    robots.parse(get_text(f"{INDEX}/robots.txt").splitlines())
+    if not robots.can_fetch(USER_AGENT, f"{INDEX}/CC-MAIN-2026-01-index?url=x"):
+        print("index.commoncrawl.org robots.txt disallows the index API; nothing read")
+        return 1
     collections = newest_collections(lambda u: json.loads(get_text(u)), args.collections)
+    per_ats = len(collections) * sum(1 + args.max_pages for _ in PATTERNS[HARVEST_ATS[0]])
+    print(f"crawls: {', '.join(collections)}; at most {2 + per_ats * len(HARVEST_ATS)} index requests, "
+          f"{args.pause:g} s apart")
     print(f"crawls: {', '.join(collections)}")
     for ats in [a.strip() for a in args.ats.split(",") if a.strip() in HARVEST_ATS]:
         found = harvest(ats, collections, get_text, args.max_pages, args.pause)

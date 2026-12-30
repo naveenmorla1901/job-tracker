@@ -64,8 +64,9 @@ SLUG_BASE = "https://raw.githubusercontent.com/ElliotGbaum/upstreamit/main/data/
 SWEEP_ATS = ("greenhouse", "lever", "ashby")
 # Boards with no public slug list: scripts/harvest_board_slugs.py finds their
 # names in the Common Crawl URL index and writes CACHE_DIR/harvest_<ats>.json.
-# With no such file an ATS is simply not swept.
-HARVEST_ATS = ("smartrecruiters", "recruitee", "breezy")
+# With no such file an ATS is simply not swept. SmartRecruiters is left out:
+# api.smartrecruiters.com's robots.txt turned an automated reader away (Dec 30).
+HARVEST_ATS = ("recruitee", "breezy")
 ALL_SWEEP_ATS = SWEEP_ATS + HARVEST_ATS
 
 BOARD_URLS = {
@@ -209,7 +210,7 @@ def covered_boards(scrapers_dir: Path = SCRAPERS_DIR) -> Dict[str, Set[str]]:
     Scraper module names count too: ``stripe.py`` covers a ``stripe`` board on
     any ATS, which errs towards skipping a board rather than doubling it.
     """
-    covered = {ats: set() for ats in ALL_SWEEP_ATS}
+    covered = {ats: set() for ats in set(ALL_SWEEP_ATS) | set(_BOARD_REF_RE)}
     modules = set()
     for path in Path(scrapers_dir).glob("*.py"):
         name = path.stem

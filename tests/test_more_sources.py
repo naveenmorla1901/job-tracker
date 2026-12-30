@@ -1,4 +1,8 @@
-"""SmartRecruiters, Recruitee and Breezy boards found in the Common Crawl index (Dec 29)."""
+"""Recruitee and Breezy boards found in the Common Crawl index (Dec 29).
+
+SmartRecruiters is parsed but not swept: api.smartrecruiters.com's robots.txt
+turned an automated reader away on Dec 30.
+"""
 import importlib.util
 import json
 from collections import Counter
@@ -98,10 +102,12 @@ def test_parse_breezy():
 
 def test_plan_includes_harvested_boards_and_skips_covered_ones():
     state = d.SweepState({})
-    boards, why = d.plan_boards({"smartrecruiters": ["Visa", "Bosch"], "breezy": ["zeta"]},
-                                {"smartrecruiters": {"visa"}}, state, now_ts=1e9)
-    assert ("smartrecruiters", "Bosch") in boards and ("breezy", "zeta") in boards
-    assert ("smartrecruiters", "Visa") not in boards and why["covered by a tracker scraper"] == 1
+    boards, why = d.plan_boards({"recruitee": ["acme", "beta"], "breezy": ["zeta"],
+                                 "smartrecruiters": ["Visa"]},
+                                {"recruitee": {"acme"}}, state, now_ts=1e9)
+    assert ("recruitee", "beta") in boards and ("breezy", "zeta") in boards
+    assert ("recruitee", "acme") not in boards and why["covered by a tracker scraper"] == 1
+    assert not any(ats == "smartrecruiters" for ats, _ in boards)  # left out (robots)
 
 
 def test_covered_boards_reads_smartrecruiters_and_breezy_scrapers(tmp_path):
@@ -119,7 +125,7 @@ def test_run_sweep_reads_harvested_boards(tmp_path):
     cache.mkdir()
     for ats in d.SWEEP_ATS:
         (cache / f"{ats}.json").write_text('{"slugs": {}}')
-    (cache / "harvest_smartrecruiters.json").write_text('{"slugs": {"Visa": {}}}')
+    (cache / "harvest_smartrecruiters.json").write_text('{"slugs": {"Visa": {}}}')  # ignored
     (cache / "harvest_recruitee.json").write_text('{"slugs": {"acme": {}}}')
     posted = "2026-12-29T15:00:00.000Z"
     http = t.FakeHttp({
@@ -132,8 +138,9 @@ def test_run_sweep_reads_harvested_boards(tmp_path):
     })
     result = d.DiscoveryResult()
     d.run_sweep(http, result, d.SweepState(), NOW, scrapers_dir=scrapers, cache_dir=cache, workers=1)
-    assert sorted(c.job["job_id"] for c in result.candidates) == ["recruitee-5", "sr-9"]
-    assert result.plan_notes["smartrecruiters boards in harvested list"] == 1
+    assert sorted(c.job["job_id"] for c in result.candidates) == ["recruitee-5"]
+    assert not any("smartrecruiters" in c[0] for c in http.calls)
+    assert result.plan_notes["recruitee boards in harvested list"] == 1
 
 
 def test_sample_script_reads_harvested_boards_only(tmp_path, monkeypatch, capsys):
@@ -149,7 +156,23 @@ def test_sample_script_reads_harvested_boards_only(tmp_path, monkeypatch, capsys
          "location": {"name": "Columbus, OH", "country": {"id": "US"}}}])})
     monkeypatch.setattr(d, "Http", lambda: fake)
     monkeypatch.setattr(d, "covered_boards", lambda: {})
-    sample.sample_harvest(tmp_path, boards=5, days=3)
+    sample.sample_harvest(tmp_path, boards=5, days=3, robots=lambda url: "allowed")
     out = capsys.readouterr().out
     assert "== breezy: 1 boards in list, 1 sampled" in out and "kept (DS/ML/AI, US, <= 3 d) 1" in out
     assert [c[0] for c in fake.calls] == ["https://zeta.breezy.hr/json"]
+
+    # A vendor whose robots.txt disallows the feed is not read at all.
+    fake.calls.clear()
+    sample.sample_harvest(tmp_path, boards=5, days=3, robots=lambda url: "disallowed")
+    assert "breezy skipped" in capsys.readouterr().out and fake.calls == []
+
+    class R:
+        def __init__(self, status, text=""):
+            self.status_code, self.text = status, text
+
+    assert sample.robots_allow("https://zeta.breezy.hr/json", lambda u: R(404)) == "allowed"
+    assert sample.robots_allow("https://zeta.breezy.hr/json",
+                               lambda u: R(200, "User-agent: *\nDisallow: /json")) == "disallowed"
+    assert sample.robots_allow("https://zeta.breezy.hr/json",
+                               lambda u: R(200, "User-agent: *\nDisallow: /admin")) == "allowed"
+    assert sample.robots_allow("https://zeta.breezy.hr/json", lambda u: R(503)) == "unreadable"
