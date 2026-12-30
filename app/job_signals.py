@@ -106,6 +106,8 @@ NON_US_PLACES = (
     "ciudad de méxico", "guadalajara", "monterrey", "são paulo", "sao paulo",
     "bogota", "bogotá", "buenos aires", "santiago, chile", "casablanca",
     "dubai", "abu dhabi", "riyadh", "doha",
+    # Added Dec 29, 2026: also read as "unclear".
+    "kathmandu", "lalitpur", "pokhara", "tunis", "sfax",
     # Added Dec 27, 2026: seen as "unclear" and so shown in the US + unclear view.
     "zagreb", "auckland", "wellington", "cairo", "lagos", "abuja", "nairobi", "accra",
     "kigali", "cape town", "johannesburg", "belgrade", "novi sad", "kyiv", "kiev", "lviv",

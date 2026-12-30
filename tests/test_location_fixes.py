@@ -39,3 +39,10 @@ def test_country_codes_that_look_like_states_still_win(text, expected):
     assert classify_location(text) == expected
 
 
+
+
+def test_kathmandu_and_tunis_are_outside_us():
+    from app.job_signals import NON_US, classify_location
+    for place in ("Kathmandu", "Lalitpur", "Pokhara", "Tunis", "Sfax", "Remote - Kathmandu"):
+        assert classify_location(place) == NON_US, place
+    assert classify_location("Columbus, OH") == "us"
