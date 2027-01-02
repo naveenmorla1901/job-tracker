@@ -28,7 +28,16 @@ LOGIN_WALL = re.compile(r"amazon\.jobs|metacareers|google\.com/about/careers|tal
 LIMITS = {"google": (3, 30, "Google allows 3 applications in 30 days"), "amazon": (10, 3650, "Amazon allows 10 active applications")}
 
 def norm(s): return re.sub(r"[^a-z0-9]", "", re.sub(r"\b(inc|llc|ltd|corp|co|company|group|the)\b", "", str(s or "").lower()))
-def nurl(u): return re.sub(r"[?#].*$", "", str(u or "").strip().lower()).rstrip("/")
+TRACKING = re.compile(r"^(utm_.*|gh_src|ref|referer|referrer|source|src|lever-(source|origin|via)|fbclid|gclid|msclkid|trk|trackingid)$", re.I)
+
+def nurl(u):
+    """Link key: no fragment, tracking parameters or trailing slash. Other query parameters stay, because many
+    sites keep the job id there (?gh_jid=, item?id=, ?jobId=), and cutting them made different jobs look alike."""
+    p = urlparse(str(u or "").strip().lower())
+    q = "&".join(sorted(f"{k}={v[0]}" for k, v in parse_qs(p.query, keep_blank_values=True).items() if not TRACKING.match(k)))
+    if not p.netloc:
+        return str(u or "").strip().lower().rstrip("/")
+    return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}" + ("?" + q if q else "")
 
 def get(url, data=None, timeout=20):
     req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
@@ -110,14 +119,18 @@ def judge(row, text, status, hist_urls, hist_ct, today):
     url, notes = row.get("url", ""), row.get("notes", "")
     head = notes.split("| from email:")[0]
     parts = [x.strip() for x in re.split(r"\s+·\s+", head) if x.strip()]
-    title = re.sub(r"\s*Applied \d\d-\d\d \?$", "", parts[0]) if parts else row.get("title", "")
+    rated = bool(parts) and "★" in parts[0]  # Glassdoor: "Company 3.6 ★ · Title · Place"
+    title = (parts[1] if rated and len(parts) > 1 else
+             re.sub(r"\s*Applied \d\d-\d\d \?$", "", parts[0]) if parts else row.get("title", ""))
     company = row.get("company") or (re.sub(r"\s*\d\.\d\s*★", "", parts[0]) if parts and "★" in parts[0] else (parts[1].split(" • ")[0] if len(parts) > 1 else ""))
     if re.search(r"Applied \d\d-\d\d", notes): return "SKIP", "job alert says you already applied"
     if nurl(url) in hist_urls: return "SKIP", "same link already in Applied Jobs"
     if company and title and (norm(company), norm(title)) in hist_ct: return "SKIP", "same company and title already in Applied Jobs"
     for key, (cap, days, why) in LIMITS.items():
         if key in url.lower() or key == norm(company):
-            n = sum(1 for (c, d) in hist_ct.values() if key in c and (today - d).days <= days)
+            # Amazon's cap is on active applications, so rejected ones don't count there.
+            n = sum(1 for v in hist_ct.values() if key in v[0] and (today - v[1]).days <= days
+                    and not (key == "amazon" and len(v) > 2 and str(v[2]).upper() == "REJECTED"))
             if n >= cap: return "SKIP", f"{why}; {n} in the window"
     if status in (404, 410): return "SKIP", "posting is gone (HTTP %d)" % status
     if text and CLOSED.search(text): return "SKIP", "posting says it is closed"
@@ -137,7 +150,7 @@ def main():
         hist_urls.add(nurl(a.get("Job URL")))
         try: d = dt.date.fromisoformat(str(a.get("Date"))[:10])
         except ValueError: d = today
-        hist_ct[(norm(a.get("Company")), norm(a.get("Title")))] = (norm(a.get("Company")), d)
+        hist_ct[(norm(a.get("Company")), norm(a.get("Title")))] = (norm(a.get("Company")), d, str(a.get("Status", "")))
     res = []
     for r in queue:
         if str(r.get("status", "New")) not in ("New", ""): continue
